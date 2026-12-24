@@ -137,10 +137,10 @@ export class RateLimiter {
         entry.count++;
       }
 
-      // Update the info to reflect the consumption
+      // Current request is permitted; remaining reflects slots left after this request
       info.used++;
       info.remaining = Math.max(0, info.remaining - 1);
-      info.isExceeded = info.used >= this.maxRequests;
+      info.isExceeded = false;
     }
 
     return info;

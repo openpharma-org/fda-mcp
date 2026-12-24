@@ -347,7 +347,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
               timestamp: new Date().toISOString(),
               mcpSpecVersion: '2025-06-18'
             }
-          }, null, 2)
+          })
         }
       ]
     };
@@ -362,6 +362,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
     requestId?: string
   ): ServerResult {
     return {
+      isError: true,
       content: [
         {
           type: 'text',
@@ -370,7 +371,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
             error,
             code,
             requestId
-          }, null, 2)
+          })
         }
       ]
     };

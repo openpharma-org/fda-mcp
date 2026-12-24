@@ -23,6 +23,98 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+type FaersFilterKind = 'range' | 'code' | 'quoted' | 'rangeOrQuoted';
+
+interface FaersFilterSpec {
+  field: string;
+  kind: FaersFilterKind;
+}
+
+const FAERS_FILTER_MAP: Record<string, FaersFilterSpec> = {
+  receivedate: { field: 'receivedate', kind: 'range' },
+  transmissiondate: { field: 'transmissiondate', kind: 'range' },
+  receiptdate: { field: 'receiptdate', kind: 'range' },
+  patient_sex: { field: 'patient.patientsex', kind: 'code' },
+  patient_age_group: { field: 'patient.patientagegroup', kind: 'code' },
+  patient_onset_age: { field: 'patient.patientonsetage', kind: 'rangeOrQuoted' },
+  patient_weight: { field: 'patient.patientweight', kind: 'rangeOrQuoted' },
+  serious: { field: 'serious', kind: 'code' },
+  seriousness_death: { field: 'seriousnessdeath', kind: 'code' },
+  seriousness_hospitalization: { field: 'seriousnesshospitalization', kind: 'code' },
+  seriousness_life_threatening: { field: 'seriousnesslifethreatening', kind: 'code' },
+  seriousness_disabling: { field: 'seriousnessdisabling', kind: 'code' },
+  seriousness_congenital_anomali: { field: 'seriousnesscongenitalanomali', kind: 'code' },
+  seriousness_other: { field: 'seriousnessother', kind: 'code' },
+  drug_medicinal_product: { field: 'patient.drug.medicinalproduct', kind: 'quoted' },
+  drug_characterization: { field: 'patient.drug.drugcharacterization', kind: 'code' },
+  drug_indication: { field: 'patient.drug.drugindication', kind: 'quoted' },
+  drug_administration_route: { field: 'patient.drug.drugadministrationroute', kind: 'quoted' },
+  drug_start_date: { field: 'patient.drug.drugstartdate', kind: 'range' },
+  drug_end_date: { field: 'patient.drug.drugenddate', kind: 'range' },
+  openfda_brand_name: { field: 'patient.drug.openfda.brand_name', kind: 'quoted' },
+  openfda_generic_name: { field: 'patient.drug.openfda.generic_name', kind: 'quoted' },
+  openfda_manufacturer_name: { field: 'patient.drug.openfda.manufacturer_name', kind: 'quoted' },
+  openfda_pharm_class_epc: { field: 'patient.drug.openfda.pharm_class_epc', kind: 'quoted' },
+  openfda_pharm_class_moa: { field: 'patient.drug.openfda.pharm_class_moa', kind: 'quoted' },
+  openfda_pharm_class_pe: { field: 'patient.drug.openfda.pharm_class_pe', kind: 'quoted' },
+  openfda_pharm_class_cs: { field: 'patient.drug.openfda.pharm_class_cs', kind: 'quoted' },
+  reaction_meddra_pt: { field: 'patient.reaction.reactionmeddrapt', kind: 'quoted' },
+  reaction_outcome: { field: 'patient.reaction.reactionoutcome', kind: 'code' },
+  occur_country: { field: 'occurcountry', kind: 'quoted' },
+  primary_source_country: { field: 'primarysourcecountry', kind: 'quoted' },
+  safety_report_id: { field: 'safetyreportid', kind: 'quoted' },
+  report_type: { field: 'reporttype', kind: 'code' },
+  company_numb: { field: 'companynumb', kind: 'quoted' },
+  fulfill_expedite_criteria: { field: 'fulfillexpeditecriteria', kind: 'code' }
+};
+
+export const FAERS_FILTER_KEYS = Object.keys(FAERS_FILTER_MAP);
+
+export function getProvidedFaersFilters(params: FdaRequestParams): string[] {
+  const record = params as unknown as Record<string, unknown>;
+  return FAERS_FILTER_KEYS.filter((key) => {
+    const val = record[key];
+    return typeof val === 'string' && val.trim().length > 0;
+  });
+}
+
+function escapeOpenFdaPhrase(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function formatFilterClause(spec: FaersFilterSpec, rawValue: string): string {
+  const value = rawValue.trim();
+  if (spec.kind === 'range' || spec.kind === 'code') {
+    return `${spec.field}:${value}`;
+  }
+  if (spec.kind === 'rangeOrQuoted') {
+    if (value.startsWith('[') || /^\d+(\.\d+)?$/.test(value)) {
+      return `${spec.field}:${value}`;
+    }
+    return `${spec.field}:"${escapeOpenFdaPhrase(value)}"`;
+  }
+  // quoted
+  if (value.includes('*') || value.includes('?')) {
+    return `${spec.field}:${value}`;
+  }
+  return `${spec.field}:"${escapeOpenFdaPhrase(value)}"`;
+}
+
+function resolveDefaultSearchType(method: FdaMethod, searchType?: FdaSearchType): FdaSearchType {
+  if (searchType) return searchType;
+  return method === 'lookup_device' ? 'device_registration' : 'general';
+}
+
+function wrapClauseIfNeeded(clause: string): string {
+  const trimmed = clause.trim();
+  // Always enclose any expression containing OR when combining with AND so expressions like
+  // "(occurcountry:US) OR (occurcountry:AU)" are grouped as "((occurcountry:US) OR (occurcountry:AU)) AND ..."
+  if (/\s+OR\s+/i.test(trimmed)) {
+    return `(${trimmed})`;
+  }
+  return trimmed;
+}
+
 export class FdaApiClient {
   private baseUrl: string;
   private timeout: number;
@@ -60,13 +152,21 @@ export class FdaApiClient {
   }
 
   private buildSearchQuery(params: FdaRequestParams): string {
-    const { search_term = '', search_type = 'general', method } = params;
+    const search_term = (params.search_term || '').trim();
+    const search_type = resolveDefaultSearchType(params.method, params.search_type);
+    const { method } = params;
+
+    if (!search_term) {
+      return '';
+    }
 
     // Check if this is a complex query (contains FDA query syntax)
     const isComplex = this.isComplexQuery(search_term);
     if (isComplex) {
       return search_term;
     }
+
+    const escaped = escapeOpenFdaPhrase(search_term);
 
     // Handle field-specific searches
     const fieldParam = this.getFieldParameter(search_type, params);
@@ -75,36 +175,56 @@ export class FdaApiClient {
       if (hasWildcards) {
         return `${fieldParam}:${search_term}`;
       } else {
-        return `${fieldParam}:"${search_term}"`;
+        return `${fieldParam}:"${escaped}"`;
       }
     }
 
     // Handle different search types with proper field queries
     switch (search_type) {
       case 'label':
-        return `(openfda.brand_name:"${search_term}" OR openfda.generic_name:"${search_term}" OR openfda.substance_name:"${search_term}")`;
+        return `(openfda.brand_name:"${escaped}" OR openfda.generic_name:"${escaped}" OR openfda.substance_name:"${escaped}")`;
 
       case 'adverse_events':
-        return `(patient.drug.medicinalproduct:"${search_term}" OR patient.drug.openfda.brand_name:"${search_term}" OR patient.drug.openfda.generic_name:"${search_term}")`;
+        return `(patient.drug.medicinalproduct:"${escaped}" OR patient.drug.openfda.brand_name:"${escaped}" OR patient.drug.openfda.generic_name:"${escaped}")`;
 
       case 'recalls':
         if (search_term.match(/^Class\s+(I{1,3}|[123])$/i)) {
-          return `classification:"${search_term}"`;
+          return `classification:"${escaped}"`;
         } else {
-          return `product_description:"${search_term}"`;
+          return `product_description:"${escaped}"`;
         }
 
       case 'shortages':
-        return `(openfda.generic_name:"${search_term}" OR openfda.brand_name:"${search_term}" OR proprietary_name:"${search_term}" OR generic_name:"${search_term}")`;
+        return `(openfda.generic_name:"${escaped}" OR openfda.brand_name:"${escaped}" OR proprietary_name:"${escaped}" OR generic_name:"${escaped}")`;
+
+      case 'substance':
+        return `(names.name:"${escaped}" OR codes.code:"${escaped}" OR approvalID:"${escaped}")`;
+
+      case 'device_registration':
+        return `(registration.name:"${escaped}" OR products.openfda.device_name:"${escaped}" OR proprietary_name:"${escaped}")`;
 
       case 'device_pma':
-        return `(trade_name:"${search_term}" OR generic_name:"${search_term}" OR applicant:"${search_term}")`;
+        return `(trade_name:"${escaped}" OR generic_name:"${escaped}" OR applicant:"${escaped}")`;
+
+      case 'device_510k':
+        return `(device_name:"${escaped}" OR applicant:"${escaped}" OR openfda.device_name:"${escaped}")`;
+
+      case 'device_udi':
+        return `(brand_name:"${escaped}" OR device_description:"${escaped}" OR company_name:"${escaped}")`;
+
+      case 'device_recalls':
+        return `(product_description:"${escaped}" OR recalling_firm:"${escaped}" OR openfda.device_name:"${escaped}")`;
+
+      case 'device_adverse_events':
+        return `(device.brand_name:"${escaped}" OR device.generic_name:"${escaped}" OR device.manufacturer_d_name:"${escaped}")`;
+
+      case 'device_classification':
+        return `(device_name:"${escaped}" OR medical_specialty_description:"${escaped}" OR product_code:"${escaped}")`;
 
       case 'general':
       default:
         // For general drug searches, search across all relevant fields
         if (method === 'lookup_drug') {
-          // Use comprehensive field search for general drug searches
           const allFields = this.getAllDrugFields();
           const hasWildcards = search_term.includes('*') || search_term.includes('?');
 
@@ -112,14 +232,13 @@ export class FdaApiClient {
             if (hasWildcards) {
               return `${fieldName}:${search_term}`;
             } else {
-              return `${fieldName}:"${search_term}"`;
+              return `${fieldName}:"${escaped}"`;
             }
           });
 
           return `(${fieldQueries.join(' OR ')})`;
         } else {
-          // Device searches
-          return `(proprietary_name:"${search_term}" OR establishment_name:"${search_term}")`;
+          return `(registration.name:"${escaped}" OR products.openfda.device_name:"${escaped}" OR proprietary_name:"${escaped}")`;
         }
     }
   }
@@ -241,6 +360,7 @@ export class FdaApiClient {
   private buildQueryParams(params: FdaRequestParams): URLSearchParams {
     const queryParams = new URLSearchParams();
     const searchClauses: string[] = [];
+    const effectiveSearchType = resolveDefaultSearchType(params.method, params.search_type);
 
     const searchQuery = this.buildSearchQuery(params);
     if (searchQuery) {
@@ -249,7 +369,10 @@ export class FdaApiClient {
 
     // Add pharmacological class filter for drugs
     if (params.pharm_class && params.method === 'lookup_drug') {
-      searchClauses.push(`openfda.pharm_class_epc:"${params.pharm_class}"`);
+      const pharmField = effectiveSearchType === 'adverse_events'
+        ? 'patient.drug.openfda.pharm_class_epc'
+        : 'openfda.pharm_class_epc';
+      searchClauses.push(`${pharmField}:"${escapeOpenFdaPhrase(params.pharm_class)}"`);
     }
 
     // Add field existence filter (combined into the single `search` parameter)
@@ -257,16 +380,44 @@ export class FdaApiClient {
       searchClauses.push(`_exists_:${params.field_exists}`);
     }
 
+    // Compile all FAERS adverse-event filters, rejecting them explicitly on non-adverse_events endpoints
+    const providedFaersFilters: Array<[string, string]> = [];
+    const paramRecord = params as unknown as Record<string, unknown>;
+    for (const key of Object.keys(FAERS_FILTER_MAP)) {
+      const val = paramRecord[key];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        providedFaersFilters.push([key, val]);
+      }
+    }
+
+    if (providedFaersFilters.length > 0) {
+      if (effectiveSearchType !== 'adverse_events') {
+        const names = providedFaersFilters.map(([k]) => k).join(', ');
+        throw errorHandler.createError(
+          FdaErrorType.VALIDATION_ERROR,
+          `Adverse event filter(s) [${names}] are only supported when search_type is "adverse_events" (got "${effectiveSearchType}").`,
+          'FDA_UNSUPPORTED_FILTER',
+          { unsupportedFilters: providedFaersFilters.map(([k]) => k), searchType: effectiveSearchType }
+        );
+      }
+      for (const [key, val] of providedFaersFilters) {
+        searchClauses.push(formatFilterClause(FAERS_FILTER_MAP[key], val));
+      }
+    }
+
     if (searchClauses.length > 0) {
-      queryParams.set('search', searchClauses.join(' AND '));
+      const combined = searchClauses.length > 1
+        ? searchClauses.map(wrapClauseIfNeeded).join(' AND ')
+        : searchClauses[0];
+      queryParams.set('search', combined);
     }
 
     if (params.limit) {
       queryParams.set('limit', params.limit.toString());
     }
 
-    if (typeof (params as any).skip === 'number' && (params as any).skip > 0) {
-      queryParams.set('skip', String((params as any).skip));
+    if (typeof params.skip === 'number' && params.skip > 0) {
+      queryParams.set('skip', String(params.skip));
     }
 
     if (params.count) {
@@ -357,15 +508,64 @@ export class FdaApiClient {
 
   private async processResponse(response: Response, requestId: string): Promise<{ results?: unknown[]; meta?: Record<string, unknown>; [key: string]: unknown }> {
     if (!response.ok) {
-      const errorText = await response.text().catch(() => 'Unknown error');
+      const errorText = await response.text().catch(() => '');
+      let parsedError: { error?: { code?: string; message?: string } } | null = null;
+      try {
+        parsedError = errorText ? JSON.parse(errorText) : null;
+      } catch {
+        parsedError = null;
+      }
+
+      // OpenFDA returns HTTP 404 with code "NOT_FOUND" when a valid search matches zero records
+      if (response.status === 404 && (parsedError?.error?.code === 'NOT_FOUND' || /no matches found/i.test(errorText))) {
+        return {
+          results: [],
+          meta: { results: { total: 0, skip: 0, limit: 0 } }
+        };
+      }
+
+      const apiMessage = parsedError?.error?.message;
+      const detailMessage = apiMessage ? `${response.status} ${response.statusText}: ${apiMessage}` : `${response.status} ${response.statusText}`;
+
+      if (response.status === 429) {
+        const retryAfterHeader = response.headers.get('retry-after');
+        let retryAfterMs: number | undefined;
+        if (retryAfterHeader) {
+          const seconds = Number(retryAfterHeader);
+          if (Number.isFinite(seconds) && seconds > 0) {
+            retryAfterMs = seconds * 1000;
+          } else {
+            const parsedDate = Date.parse(retryAfterHeader);
+            if (!Number.isNaN(parsedDate) && parsedDate > Date.now()) {
+              retryAfterMs = parsedDate - Date.now();
+            }
+          }
+        }
+        throw errorHandler.createError(
+          FdaErrorType.RATE_LIMIT_ERROR,
+          `FDA API rate limit exceeded (${detailMessage})`,
+          'FDA_429',
+          {
+            status: 429,
+            statusText: response.statusText,
+            retryAfterMs,
+            body: errorText.substring(0, 500)
+          },
+          undefined,
+          requestId
+        );
+      }
+
+      const errorType = response.status >= 500 ? FdaErrorType.API_ERROR : FdaErrorType.VALIDATION_ERROR;
       throw errorHandler.createError(
-        response.status >= 500 ? FdaErrorType.API_ERROR : FdaErrorType.VALIDATION_ERROR,
-        `FDA API error: ${response.status} ${response.statusText}`,
+        errorType,
+        `FDA API error: ${detailMessage}`,
         `FDA_${response.status}`,
         {
           status: response.status,
           statusText: response.statusText,
-          body: errorText
+          openFdaCode: parsedError?.error?.code,
+          body: errorText.substring(0, 500)
         },
         undefined,
         requestId
@@ -374,7 +574,10 @@ export class FdaApiClient {
 
     try {
       const data = await response.json();
-      logger.debug(`FDA API raw response: ${JSON.stringify(data).substring(0, 500)}...`, {}, { component: 'FDA_API_CLIENT', requestId });
+      logger.debug('FDA API response parsed', {
+        resultCount: Array.isArray(data?.results) ? data.results.length : 0,
+        total: data?.meta?.results?.total ?? null
+      }, { component: 'FDA_API_CLIENT', requestId });
       return data;
     } catch (error) {
       throw errorHandler.createError(
@@ -449,18 +652,21 @@ export class FdaApiClient {
   public async search(params: FdaRequestParams, requestId: string): Promise<FdaResponse> {
     this.requestStats.totalRequests++;
 
+    const executeSearch = async (): Promise<FdaResponse> => {
+      const effectiveSearchType = resolveDefaultSearchType(params.method, params.search_type);
+      const endpoint = this.getEndpoint(params.method, effectiveSearchType);
+      const queryParams = this.buildQueryParams(params);
+      const url = this.buildUrl(endpoint, queryParams);
+
+      const response = await this.makeRequest(url, requestId);
+      const data = await this.processResponse(response, requestId);
+
+      return this.transformResponse(data, params, queryParams.get('search') || '', effectiveSearchType, requestId);
+    };
+
     // Skip deduplication if disabled
     if (!this.deduplicationEnabled) {
-      return this.executeWithRetry(async () => {
-        const endpoint = this.getEndpoint(params.method, params.search_type || 'general');
-        const queryParams = this.buildQueryParams(params);
-        const url = this.buildUrl(endpoint, queryParams);
-
-        const response = await this.makeRequest(url, requestId);
-        const data = await this.processResponse(response, requestId);
-
-        return this.transformResponse(data, params, requestId);
-      }, requestId, 'search');
+      return this.executeWithRetry(executeSearch, requestId, 'search');
     }
 
     // Generate unique key for this request
@@ -483,17 +689,7 @@ export class FdaApiClient {
     }
 
     // Create new request promise
-    const requestPromise = this.executeWithRetry(async () => {
-      const endpoint = this.getEndpoint(params.method, params.search_type || 'general');
-      const queryParams = this.buildQueryParams(params);
-      const url = this.buildUrl(endpoint, queryParams);
-
-      const response = await this.makeRequest(url, requestId);
-      const data = await this.processResponse(response, requestId);
-
-      // Transform API response to standardized format
-      return this.transformResponse(data, params, requestId);
-    }, requestId, 'search');
+    const requestPromise = this.executeWithRetry(executeSearch, requestId, 'search');
 
     // Store the promise for deduplication and clean up without creating a detached rejecting chain
     this.ongoingRequests.set(requestKey, requestPromise);
@@ -513,23 +709,36 @@ export class FdaApiClient {
     }
   }
 
-  private transformResponse(data: { results?: unknown[]; meta?: Record<string, unknown>; [key: string]: unknown }, params: FdaRequestParams, requestId: string): FdaResponse {
+  private transformResponse(
+    data: { results?: unknown[]; meta?: Record<string, unknown>; [key: string]: unknown },
+    params: FdaRequestParams,
+    effectiveQuery: string,
+    effectiveSearchType: FdaSearchType,
+    requestId: string
+  ): FdaResponse {
     const results = (data.results as FdaDrugRecord[]) || [];
-    const meta = data.meta || {};
+    const metaResults = (data.meta?.results as { total?: number; skip?: number; limit?: number } | undefined) || {};
+    const total = typeof metaResults.total === 'number' ? metaResults.total : results.length;
+    const skip = typeof metaResults.skip === 'number' ? metaResults.skip : (params.skip || 0);
+    const limit = typeof metaResults.limit === 'number' ? metaResults.limit : (params.limit || 10);
 
-    logger.debug(`Transform data: ${JSON.stringify(data).substring(0, 200)}...`, {}, { component: 'FDA_API_CLIENT', requestId });
-    logger.debug(`Transform params: ${JSON.stringify(params)}`, {}, { component: 'FDA_API_CLIENT', requestId });
+    logger.debug('Transformed FDA API response', {
+      searchType: effectiveSearchType,
+      resultCount: results.length,
+      total
+    }, { component: 'FDA_API_CLIENT', requestId });
 
     return {
       success: true,
       query: params.search_term || '',
-      search_type: params.search_type || 'general',
-      total_results: (meta.results as { total?: number })?.total || results.length,
-      results: results,
+      effective_query: effectiveQuery,
+      search_type: effectiveSearchType,
+      total_results: total,
+      results,
       metadata: {
-        total: (meta.results as { total?: number })?.total || results.length,
-        skip: (meta.results as { skip?: number })?.skip || 0,
-        limit: (meta.results as { limit?: number })?.limit || params.limit || 10
+        total,
+        skip,
+        limit
       }
     };
   }
@@ -542,6 +751,7 @@ export class FdaApiClient {
       ]));
 
       const response = await this.makeRequest(url, requestId, { timeout: 5000 });
+      await response.body?.cancel().catch(() => {});
       return response.ok;
     } catch (error) {
       logger.error('FDA API health check failed', error as Error, {

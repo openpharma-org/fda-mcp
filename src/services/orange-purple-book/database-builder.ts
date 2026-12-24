@@ -15,7 +15,7 @@ import type {
 } from '../../types/orange-purple-book/index.js';
 import { logger } from '../../logging/index.js';
 
-export const SCHEMA_VERSION = '2';
+export const SCHEMA_VERSION = '3';
 
 function runTransaction(db: DatabaseSync, fn: () => void): void {
   db.exec('BEGIN');
@@ -138,6 +138,16 @@ export function createIndexes(db: DatabaseSync): void {
   db.exec('CREATE INDEX IF NOT EXISTS idx_products_appl_no ON products(appl_type, appl_no)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_products_te_code ON products(te_code)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_products_rld ON products(rld)');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_products_anda_ingredient_form_te
+    ON products(UPPER(ingredient), UPPER(dosage_form), UPPER(route), te_code, applicant, strength)
+    WHERE appl_type = 'A'
+  `);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_products_anda_ingredient_te
+    ON products(UPPER(ingredient), te_code, applicant, strength)
+    WHERE appl_type = 'A'
+  `);
 
   db.exec('CREATE INDEX IF NOT EXISTS idx_patents_appl_no ON patents(appl_type, appl_no)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_patents_patent_no ON patents(patent_no)');

@@ -42,9 +42,47 @@ export interface FdaRequestParams {
   search_term?: string;
   search_type?: FdaSearchType;
   limit?: number;
+  skip?: number;
   count?: string;
   pharm_class?: string;
   field_exists?: string;
+
+  // FAERS Adverse Event filters
+  receivedate?: string;
+  transmissiondate?: string;
+  receiptdate?: string;
+  patient_sex?: '1' | '2';
+  patient_age_group?: '1' | '2' | '3' | '4' | '5' | '6';
+  patient_onset_age?: string;
+  patient_weight?: string;
+  serious?: '1' | '2';
+  seriousness_death?: '1';
+  seriousness_hospitalization?: '1';
+  seriousness_life_threatening?: '1';
+  seriousness_disabling?: '1';
+  seriousness_congenital_anomali?: '1';
+  seriousness_other?: '1';
+  drug_medicinal_product?: string;
+  drug_characterization?: '1' | '2' | '3';
+  drug_indication?: string;
+  drug_administration_route?: string;
+  drug_start_date?: string;
+  drug_end_date?: string;
+  openfda_brand_name?: string;
+  openfda_generic_name?: string;
+  openfda_manufacturer_name?: string;
+  openfda_pharm_class_epc?: string;
+  openfda_pharm_class_moa?: string;
+  openfda_pharm_class_pe?: string;
+  openfda_pharm_class_cs?: string;
+  reaction_meddra_pt?: string;
+  reaction_outcome?: string;
+  occur_country?: string;
+  primary_source_country?: string;
+  safety_report_id?: string;
+  report_type?: string;
+  company_numb?: string;
+  fulfill_expedite_criteria?: '1';
 
   // Field-specific parameters
   fields_for_general?: string;
@@ -138,6 +176,7 @@ export interface FdaDrugRecord {
 export interface FdaResponse {
   success: boolean;
   query: string;
+  effective_query?: string;
   search_type: string;
   total_results: number;
   results: FdaDrugRecord[];

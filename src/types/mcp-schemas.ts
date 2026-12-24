@@ -306,7 +306,10 @@ export const FdaSearchTermSchema = z.string()
   .min(1, 'Search term cannot be empty')
   .max(500, 'Search term cannot exceed 500 characters')
   .refine(
-    (term) => !/[<>"'&]/.test(term),
+    (term) => !/[<>]/.test(term) && !Array.from(term).some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 32 || code === 127;
+    }),
     'Search term contains invalid characters'
   );
 
@@ -348,10 +351,10 @@ export const McpFdaRequestParamsSchema = z.object({
   search_term: FdaSearchTermSchema.optional(),
 
   search_type: z.enum([
-    'general', 'label', 'adverse_events', 'recalls', 'shortages',
+    'general', 'label', 'adverse_events', 'recalls', 'shortages', 'substance',
     'device_registration', 'device_pma', 'device_510k', 'device_udi',
     'device_recalls', 'device_adverse_events', 'device_classification'
-  ]).default('general'),
+  ]).optional(),
 
   limit: FdaLimitSchema.default(10),
 
@@ -418,6 +421,7 @@ export const McpFdaRequestParamsSchema = z.object({
   fields_for_label: z.string().max(1000).optional(),
   fields_for_recalls: z.string().max(1000).optional(),
   fields_for_shortages: z.string().max(1000).optional(),
+  fields_for_substance: z.string().max(1000).optional(),
   fields_for_device_registration: z.string().max(1000).optional(),
   fields_for_device_pma: z.string().max(1000).optional(),
   fields_for_device_510k: z.string().max(1000).optional(),

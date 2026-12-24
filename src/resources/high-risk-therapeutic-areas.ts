@@ -154,39 +154,22 @@ export class HighRiskTherapeuticAreasResource extends BaseResource {
         },
 
         methodology: {
-          dataIntegration: 'Multi-factor analysis combining shortage frequency, discontinuation risk, and safety signals',
-          riskScoring: 'Weighted composite scoring with shortage burden (40%), safety signals (30%), discontinuation risk (20%), market concentration (10%)',
-          refreshFrequency: 'Weekly analysis with daily shortage monitoring',
-          validationApproach: 'Cross-referenced with industry shortage reports and regulatory alerts',
+          dataIntegration: 'Live OpenFDA count aggregations across four endpoints: current shortages, planned discontinuations, serious FAERS reports by EPC drug class, and Drugs@FDA prescription product counts by sponsor',
+          riskScoring: 'Percentile thresholds within each returned OpenFDA count table (top 10% = CRITICAL, top 25% = HIGH, remainder = MEDIUM). No composite weighted score or external cross-validation is applied.',
+          refreshFrequency: 'Computed live on request from OpenFDA',
           dataSourceDetails: {
             shortagesDatabase: {
-              endpoint: 'FDA Drug Shortages Database',
-              coverage: 'All manufacturer-reported shortages to FDA',
-              updateFrequency: 'Real-time as manufacturers report',
-              recordCount: '2000+ active shortage records analyzed'
+              endpoint: '/drug/shortages.json (status:Current, count=therapeutic_category, limit=20)'
+            },
+            discontinuationsDatabase: {
+              endpoint: '/drug/shortages.json (status:"To Be Discontinued", count=therapeutic_category, limit=15)'
             },
             adverseEventsDatabase: {
-              endpoint: 'FDA Adverse Event Reporting System (FAERS)',
-              coverage: 'Serious adverse events from healthcare providers and manufacturers',
-              updateFrequency: 'Quarterly FDA database updates',
-              recordCount: '18M+ serious adverse event records analyzed'
+              endpoint: '/drug/event.json (serious:1, count=patient.drug.openfda.pharm_class_epc.exact, limit=15)'
             },
             drugsDatabase: {
-              endpoint: 'Drugs@FDA Database',
-              coverage: 'All FDA-approved prescription drugs',
-              updateFrequency: 'Daily FDA updates',
-              recordCount: '40K+ approved drug records analyzed'
+              endpoint: '/drug/drugsfda.json (products.marketing_status:Prescription, count=sponsor_name, limit=15)'
             }
-          },
-          analyticalFramework: {
-            riskThresholds: {
-              critical: 'Top 10% of each risk category (highest impact areas)',
-              high: 'Top 25% of each risk category (significant impact areas)',
-              medium: 'Below top 25% but above baseline',
-              low: 'Baseline risk levels'
-            },
-            convergenceAnalysis: 'Areas appearing in top 5 of multiple risk categories flagged for priority intervention',
-            temporalAnalysis: 'Trend analysis over 12-month rolling window for shortage patterns'
           }
         },
 
@@ -200,36 +183,21 @@ export class HighRiskTherapeuticAreasResource extends BaseResource {
         disclaimer: 'This intelligence report combines multiple FDA databases for strategic analysis. For operational decisions, consult individual FDA databases directly and validate with current market conditions.',
 
         metadata: {
-          analysisScope: '20 therapeutic areas across 4 risk dimensions',
-          dataPoints: '2M+ shortage records, 18M+ adverse event reports, 40K+ drug approvals, 15+ major manufacturers analyzed',
-          refreshCycle: 'Weekly comprehensive analysis with daily shortage monitoring',
+          analysisScope: `Top ${currentShortageData.results.length} shortage therapeutic areas, ${discontinuationData.results.length} discontinuation areas, ${safetySignalData.results.length} EPC safety classes, and ${marketConcentrationData.results.length} sponsors`,
           lastQuery: new Date().toISOString(),
-          confidenceLevel: 'High - based on official FDA databases',
           coverageMetrics: {
-            therapeuticAreasAnalyzed: 20,
-            shortageRecordsProcessed: currentShortageData.results.reduce((sum: number, r: any) => sum + r.count, 0),
-            discontinuationRecordsProcessed: discontinuationData.results.reduce((sum: number, r: any) => sum + r.count, 0),
-            safetyRecordsProcessed: safetySignalData.results.reduce((sum: number, r: any) => sum + r.count, 0),
+            therapeuticAreasAnalyzed: currentShortageData.results.length,
+            shortageRecordsInTopResults: currentShortageData.results.reduce((sum: number, r: any) => sum + r.count, 0),
+            discontinuationRecordsInTopResults: discontinuationData.results.reduce((sum: number, r: any) => sum + r.count, 0),
+            safetyRecordsInTopResults: safetySignalData.results.reduce((sum: number, r: any) => sum + r.count, 0),
             manufacturersAnalyzed: marketConcentrationData.results.length
           },
-          qualityAssurance: {
-            dataValidation: 'Cross-validation against multiple FDA endpoints',
-            outlierDetection: 'Statistical outlier analysis for data quality',
-            trendValidation: 'Historical trend analysis for consistency',
-            expertReview: 'Quarterly review by pharmaceutical supply chain experts'
-          },
           limitations: [
-            'Analysis limited to FDA-reported data; may not capture all market disruptions',
-            'Safety signals reflect reporting patterns, not necessarily causation',
-            'Market concentration based on FDA approvals, not actual market share',
-            'International supply chain factors not included in current analysis'
-          ],
-          updateSchedule: {
-            dailyUpdates: 'Shortage status monitoring',
-            weeklyUpdates: 'Comprehensive risk assessment refresh',
-            monthlyUpdates: 'Trend analysis and pattern recognition',
-            quarterlyUpdates: 'Methodology review and calibration'
-          }
+            'Analysis limited to OpenFDA top-N count buckets; does not capture all market disruptions',
+            'Safety signals reflect FAERS reporting volume, not incidence or causation',
+            'Market concentration reflects Drugs@FDA prescription product counts, not actual market share',
+            'International supply chain factors are not included'
+          ]
         }
       };
 

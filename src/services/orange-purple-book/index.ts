@@ -150,6 +150,12 @@ export class OrangePurpleBookService {
   private db: DatabaseSync | null = null;
   private dbIno: number | null = null;
   private dbMtimeMs: number | null = null;
+  private cachedMeta: {
+    ino: number;
+    mtimeMs: number;
+    schemaVersion: string;
+    purpleBookStatus: string;
+  } | null = null;
   private lastRefreshFailureAt: number | null = null;
   private initPromise: Promise<void> | null = null;
   private dataDir: string;
@@ -273,6 +279,7 @@ export class OrangePurpleBookService {
     this.db = new DatabaseSync(this.dbPath, { readOnly: true });
     this.dbIno = stat.ino;
     this.dbMtimeMs = stat.mtimeMs;
+    this.cachedMeta = null;
   }
 
   private isProcessAlive(pid: number): boolean {
@@ -351,6 +358,7 @@ export class OrangePurpleBookService {
    */
   private isDatabaseFresh(): boolean {
     if (!fs.existsSync(this.dbPath)) {
+      this.cachedMeta = null;
       return false;
     }
 
@@ -362,27 +370,56 @@ export class OrangePurpleBookService {
       return false;
     }
 
+    // Fast path: reuse validated metadata when file inode/mtime haven't changed
+    if (
+      this.cachedMeta &&
+      this.cachedMeta.ino === stats.ino &&
+      this.cachedMeta.mtimeMs === stats.mtimeMs
+    ) {
+      if (this.cachedMeta.schemaVersion !== SCHEMA_VERSION) {
+        return false;
+      }
+      if (
+        (this.cachedMeta.purpleBookStatus === 'unavailable' || this.cachedMeta.purpleBookStatus === 'stale') &&
+        age > PURPLE_BOOK_RETRY_MS
+      ) {
+        return false;
+      }
+      return true;
+    }
+
     try {
-      const checkDb = new DatabaseSync(this.dbPath, { readOnly: true });
+      // Reuse open connection if it matches current file, otherwise inspect with a temporary handle
+      const useExisting = this.db !== null && this.dbIno === stats.ino && this.dbMtimeMs === stats.mtimeMs;
+      const checkDb = useExisting ? this.db! : new DatabaseSync(this.dbPath, { readOnly: true });
       try {
         const rows = checkDb
           .prepare("SELECT key, value FROM metadata WHERE key IN ('schema_version', 'purple_book_status')")
           .all() as Array<{ key: string; value: string }>;
         const meta = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-        if (meta.schema_version !== SCHEMA_VERSION) {
+        this.cachedMeta = {
+          ino: stats.ino,
+          mtimeMs: stats.mtimeMs,
+          schemaVersion: meta.schema_version || '',
+          purpleBookStatus: meta.purple_book_status || 'ok',
+        };
+        if (this.cachedMeta.schemaVersion !== SCHEMA_VERSION) {
           return false;
         }
         if (
-          (meta.purple_book_status === 'unavailable' || meta.purple_book_status === 'stale') &&
+          (this.cachedMeta.purpleBookStatus === 'unavailable' || this.cachedMeta.purpleBookStatus === 'stale') &&
           age > PURPLE_BOOK_RETRY_MS
         ) {
           return false;
         }
         return true;
       } finally {
-        checkDb.close();
+        if (!useExisting) {
+          checkDb.close();
+        }
       }
     } catch {
+      this.cachedMeta = null;
       return false;
     }
   }
@@ -507,11 +544,21 @@ export class OrangePurpleBookService {
     const db = this.getDb();
     const ftsQuery = sanitizeFtsQuery(drugName);
     if (!ftsQuery) {
-      return { brandProducts: [], genericProducts: [], totalCount: 0 };
+      return { brandProducts: [], genericProducts: [], totalCount: 0, returnedCount: 0, totalMatching: 0, isTruncated: false };
     }
 
     const normalizedName = drugName.trim().toUpperCase();
     const applFilter = includeGenerics ? '' : "AND p.appl_type = 'N'";
+
+    const countRow = db
+      .prepare(`
+        SELECT COUNT(*) AS cnt FROM products p
+        JOIN products_fts fts ON p.id = fts.rowid
+        WHERE products_fts MATCH ?
+        ${applFilter}
+      `)
+      .get(ftsQuery) as { cnt: number };
+    const totalMatching = Number(countRow?.cnt ?? 0);
 
     const query = `
       SELECT p.* FROM products p
@@ -537,48 +584,133 @@ export class OrangePurpleBookService {
     const genericProducts = includeGenerics
       ? convertedProducts.filter((p) => p.applType === 'A')
       : [];
+    const returnedCount = brandProducts.length + genericProducts.length;
 
     return {
       brandProducts,
       genericProducts,
-      totalCount: brandProducts.length + genericProducts.length,
+      totalCount: returnedCount,
+      returnedCount,
+      totalMatching,
+      isTruncated: totalMatching > returnedCount,
     };
   }
 
   /**
    * Get therapeutic equivalents for a drug.
-   * Resolves the Reference Listed Drug (brand) first, then queries all ANDA generics
-   * sharing its active ingredient directly (avoiding FTS brand-name misses and LIMIT caps).
+   * Resolves the Reference Listed Drug (brand) first, matches ANDA generics by active
+   * ingredient + dosage form + route (keeping other formulations separate), and classifies
+   * all FDA A-rated TE codes (AB, AP, AA, AT, AN, AO, etc.) as therapeutically equivalent.
    */
   getTherapeuticEquivalents(drugName: string): TherapeuticEquivalentsResult {
     const db = this.getDb();
     const brandResult = this.searchOrangeBook(drugName, false);
+    const normalized = drugName.trim().toUpperCase();
     const rld =
+      brandResult.brandProducts.find((p) => p.tradeName.toUpperCase() === normalized && p.rld === 'Yes') ||
+      brandResult.brandProducts.find((p) => p.tradeName.toUpperCase() === normalized) ||
       brandResult.brandProducts.find((p) => p.rld === 'Yes') ||
       brandResult.brandProducts[0] ||
       null;
 
-    let genericProducts: OrangeBookProduct[];
+    const parseTeCodes = (teCode?: string): string[] =>
+      (teCode || '')
+        .split(/[,\s]+/)
+        .map((c) => c.trim().toUpperCase())
+        .filter((c) => c.length > 0);
+    const isACode = (code: string): boolean => /^A[A-Z0-9]*$/.test(code);
+    const isNumberedACode = (code: string): boolean => /^A[A-Z]\d+$/.test(code);
+
+    let matchedGenerics: OrangeBookProduct[];
+    let otherFormulationGenerics: OrangeBookProduct[] = [];
+
     if (rld) {
-      const rows = db
-        .prepare(`
-          SELECT * FROM products
-          WHERE appl_type = 'A' AND UPPER(ingredient) = UPPER(?)
-          ORDER BY te_code, applicant, strength
-        `)
-        .all(rld.ingredient) as Array<Record<string, any>>;
-      genericProducts = rows.map(convertProduct);
+      const hasFormAndRoute = Boolean(rld.dosageForm && rld.route);
+      if (hasFormAndRoute) {
+        const sameFormRows = db
+          .prepare(`
+            SELECT * FROM products
+            WHERE appl_type = 'A'
+              AND UPPER(ingredient) = UPPER(?)
+              AND UPPER(dosage_form) = UPPER(?)
+              AND UPPER(route) = UPPER(?)
+            ORDER BY te_code, applicant, strength
+          `)
+          .all(rld.ingredient, rld.dosageForm, rld.route) as Array<Record<string, any>>;
+        matchedGenerics = sameFormRows.map(convertProduct);
+
+        const otherFormRows = db
+          .prepare(`
+            SELECT * FROM products
+            WHERE appl_type = 'A'
+              AND UPPER(ingredient) = UPPER(?)
+              AND NOT (UPPER(dosage_form) = UPPER(?) AND UPPER(route) = UPPER(?))
+            ORDER BY dosage_form, route, te_code, applicant, strength
+          `)
+          .all(rld.ingredient, rld.dosageForm, rld.route) as Array<Record<string, any>>;
+        otherFormulationGenerics = otherFormRows.map(convertProduct);
+      } else {
+        const rows = db
+          .prepare(`
+            SELECT * FROM products
+            WHERE appl_type = 'A' AND UPPER(ingredient) = UPPER(?)
+            ORDER BY te_code, applicant, strength
+          `)
+          .all(rld.ingredient) as Array<Record<string, any>>;
+        matchedGenerics = rows.map(convertProduct);
+      }
     } else {
-      genericProducts = this.searchOrangeBook(drugName, true).genericProducts;
+      matchedGenerics = this.searchOrangeBook(drugName, true).genericProducts;
     }
 
-    const teRatedGenerics = genericProducts.filter((p) => p.teCode?.startsWith('AB'));
-    const nonTeGenerics = genericProducts.filter((p) => !p.teCode?.startsWith('AB'));
+    const rldNumberedCodes = new Set(parseTeCodes(rld?.teCode).filter(isNumberedACode));
+    const rldStrength = (rld?.strength || '').trim().toUpperCase();
+
+    const teRatedGenerics: OrangeBookProduct[] = [];
+    const otherStrengthTeRatedGenerics: OrangeBookProduct[] = [];
+    const otherTeGroupGenerics: OrangeBookProduct[] = [];
+    const nonTeGenerics: OrangeBookProduct[] = [];
+
+    for (const generic of matchedGenerics) {
+      const genCodes = parseTeCodes(generic.teCode);
+      const genACodes = genCodes.filter(isACode);
+      if (genACodes.length === 0) {
+        nonTeGenerics.push(generic);
+        continue;
+      }
+
+      // When RLD belongs to one or more numbered TE groups (e.g. AB2 or AB1,AB2 on Synthroid),
+      // the generic must share at least one matching numbered TE code to be equivalent.
+      if (rldNumberedCodes.size > 0 && !genACodes.some((c) => rldNumberedCodes.has(c))) {
+        otherTeGroupGenerics.push(generic);
+        continue;
+      }
+
+      // Distinguish exact strength equivalence to the selected RLD from other strengths
+      const genStrength = (generic.strength || '').trim().toUpperCase();
+      if (rldStrength && genStrength && genStrength !== rldStrength) {
+        otherStrengthTeRatedGenerics.push(generic);
+      } else {
+        teRatedGenerics.push(generic);
+      }
+    }
 
     return {
       referenceListedDrug: rld,
+      matchedFormulation: rld
+        ? {
+            ingredient: rld.ingredient,
+            dosageForm: rld.dosageForm,
+            route: rld.route,
+            strength: rld.strength,
+            teCode: rld.teCode,
+          }
+        : null,
       teRatedGenerics,
+      otherStrengthTeRatedGenerics,
+      otherTeGroupGenerics,
       nonTeGenerics,
+      otherFormulationGenerics,
     };
   }
 
@@ -643,6 +775,7 @@ export class OrangePurpleBookService {
    * returned `patents` and `exclusivity` arrays are filtered to `yearsAhead` when positive.
    */
   analyzePatentCliff(drugName: string, yearsAhead = 5): PatentCliffAnalysis {
+    const db = this.getDb();
     const searchResult = this.searchOrangeBook(drugName, false);
 
     if (searchResult.brandProducts.length === 0) {
@@ -650,13 +783,60 @@ export class OrangePurpleBookService {
     }
 
     const normalized = drugName.trim().toUpperCase();
-    const product =
-      searchResult.brandProducts.find((p) => p.tradeName.toUpperCase() === normalized && p.rld === 'Yes') ||
-      searchResult.brandProducts.find((p) => p.tradeName.toUpperCase() === normalized) ||
+    const exactBrandMatches = searchResult.brandProducts.filter(
+      (p) => p.tradeName.toUpperCase() === normalized
+    );
+    const primaryProduct =
+      exactBrandMatches.find((p) => p.rld === 'Yes') ||
+      exactBrandMatches[0] ||
       searchResult.brandProducts.find((p) => p.rld === 'Yes') ||
       searchResult.brandProducts[0];
 
-    const patentExclusivity = this.getPatentExclusivity(`${product.applType}${product.applNo}`);
+    // Always resolve ALL distinct NDAs for the selected brand's trade name, whether the caller
+    // searched by brand ("Imbruvica") or by active ingredient ("ibrutinib").
+    const primaryTradeName = (primaryProduct.tradeName || '').trim();
+    let candidateProducts: OrangeBookProduct[];
+    if (primaryTradeName) {
+      const sameBrandRows = db
+        .prepare(`
+          SELECT * FROM products
+          WHERE appl_type = 'N' AND UPPER(trade_name) = UPPER(?)
+          ORDER BY rld DESC, appl_no
+        `)
+        .all(primaryTradeName) as Array<Record<string, any>>;
+      candidateProducts = sameBrandRows.length > 0 ? sameBrandRows.map(convertProduct) : [primaryProduct];
+    } else {
+      candidateProducts = [primaryProduct];
+    }
+
+    const otherMatchingBrands = Array.from(
+      new Set(
+        searchResult.brandProducts
+          .map((p) => (p.tradeName || '').trim())
+          .filter((name) => name.length > 0 && name.toUpperCase() !== primaryTradeName.toUpperCase())
+      )
+    );
+
+    const distinctAppsMap = new Map<string, { applType: string; applNo: string; tradeName: string }>();
+    for (const prod of candidateProducts) {
+      const key = `${prod.applType}${prod.applNo}`;
+      if (!distinctAppsMap.has(key)) {
+        distinctAppsMap.set(key, {
+          applType: prod.applType,
+          applNo: prod.applNo,
+          tradeName: prod.tradeName,
+        });
+      }
+    }
+    const applicationsAnalyzed = Array.from(distinctAppsMap.values());
+
+    const allPatents: PatentExclusivityResult['patents'] = [];
+    const allExclusivities: PatentExclusivityResult['exclusivity'] = [];
+    for (const app of applicationsAnalyzed) {
+      const pe = this.getPatentExclusivity(`${app.applType}${app.applNo}`);
+      allPatents.push(...pe.patents);
+      allExclusivities.push(...pe.exclusivity);
+    }
 
     const now = new Date();
     const horizon = yearsAhead > 0
@@ -674,48 +854,120 @@ export class OrangePurpleBookService {
       return date ? date <= horizon : false;
     };
 
-    const activePatents = patentExclusivity.patents
-      .filter((p) => p.patentExpireDate && isFuture(p.patentExpireDate))
-      .sort((a, b) => sortByDate(a.patentExpireDate, b.patentExpireDate));
+    // Exclude delisted patents and deduplicate across product/use-code rows
+    const dedupPatentsMap = new Map<
+      string,
+      {
+        no: string;
+        applNo: string;
+        expires: string;
+        useCodes: Set<string>;
+        productNos: Set<string>;
+        drugSubstanceFlag: string;
+        drugProductFlag: string;
+      }
+    >();
 
-    const activeExclusivities = patentExclusivity.exclusivity
-      .filter((e) => e.exclusivityDate && isFuture(e.exclusivityDate))
-      .sort((a, b) => sortByDate(a.exclusivityDate, b.exclusivityDate));
+    for (const p of allPatents) {
+      if (p.delistFlag && p.delistFlag.trim().length > 0) {
+        continue;
+      }
+      if (!p.patentExpireDate || !isFuture(p.patentExpireDate)) {
+        continue;
+      }
+      const key = `${p.applNo}|${p.patentNo}|${p.patentExpireDate}`;
+      const existing = dedupPatentsMap.get(key);
+      if (existing) {
+        if (p.patentUseCode) existing.useCodes.add(p.patentUseCode);
+        if (p.productNo) existing.productNos.add(p.productNo);
+        if (p.drugSubstanceFlag === 'Y') existing.drugSubstanceFlag = 'Y';
+        if (p.drugProductFlag === 'Y') existing.drugProductFlag = 'Y';
+      } else {
+        const useCodes = new Set<string>();
+        if (p.patentUseCode) useCodes.add(p.patentUseCode);
+        const productNos = new Set<string>();
+        if (p.productNo) productNos.add(p.productNo);
+        dedupPatentsMap.set(key, {
+          no: p.patentNo,
+          applNo: p.applNo,
+          expires: p.patentExpireDate,
+          useCodes,
+          productNos,
+          drugSubstanceFlag: p.drugSubstanceFlag || '',
+          drugProductFlag: p.drugProductFlag || '',
+        });
+      }
+    }
 
-    const nextPatentExpiration = activePatents[0]?.patentExpireDate || null;
-    const allPatentsExpire = activePatents[activePatents.length - 1]?.patentExpireDate || null;
-    const exclusivityExpires = activeExclusivities[activeExclusivities.length - 1]?.exclusivityDate || null;
+    const activePatents = Array.from(dedupPatentsMap.values()).sort((a, b) =>
+      sortByDate(a.expires, b.expires)
+    );
 
-    // Generic entry is the chronologically LATEST of allPatentsExpire and exclusivityExpires
+    // Deduplicate active exclusivities by (applNo, code, date)
+    const dedupExclMap = new Map<string, { code: string; applNo: string; expires: string }>();
+    for (const e of allExclusivities) {
+      if (!e.exclusivityDate || !isFuture(e.exclusivityDate)) continue;
+      const key = `${e.applNo}|${e.exclusivityCode}|${e.exclusivityDate}`;
+      if (!dedupExclMap.has(key)) {
+        dedupExclMap.set(key, {
+          code: e.exclusivityCode,
+          applNo: e.applNo,
+          expires: e.exclusivityDate,
+        });
+      }
+    }
+    const activeExclusivities = Array.from(dedupExclMap.values()).sort((a, b) =>
+      sortByDate(a.expires, b.expires)
+    );
+
+    const nextPatentExpiration = activePatents[0]?.expires || null;
+    const allPatentsExpire = activePatents[activePatents.length - 1]?.expires || null;
+    const exclusivityExpires = activeExclusivities[activeExclusivities.length - 1]?.expires || null;
+
+    // Latest listed expiry is the chronologically LATEST of allPatentsExpire and exclusivityExpires
     const loeCandidates = [allPatentsExpire, exclusivityExpires].filter((d): d is string => Boolean(d));
     loeCandidates.sort(sortByDate);
-    const genericEntryEstimate = loeCandidates[loeCandidates.length - 1] || null;
+    const latestListedExpiry = loeCandidates[loeCandidates.length - 1] || null;
 
-    const genericDate = genericEntryEstimate ? parseDate(genericEntryEstimate) : null;
-    const yearsUntilLOE = genericDate
-      ? Math.round(((genericDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24 * 365.25)) * 10) / 10
+    const latestDate = latestListedExpiry ? parseDate(latestListedExpiry) : null;
+    const yearsUntilLOE = latestDate
+      ? Math.round(((latestDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24 * 365.25)) * 10) / 10
       : null;
 
-    const windowPatents = activePatents.filter((p) => withinHorizon(p.patentExpireDate));
-    const windowExclusivities = activeExclusivities.filter((e) => withinHorizon(e.exclusivityDate));
+    const windowPatents = activePatents.filter((p) => withinHorizon(p.expires));
+    const windowExclusivities = activeExclusivities.filter((e) => withinHorizon(e.expires));
 
     return {
-      drug: product.tradeName || product.ingredient,
+      drug: primaryProduct.tradeName || primaryProduct.ingredient,
+      applicationsAnalyzed,
+      ...(otherMatchingBrands.length > 0 ? { otherMatchingBrands } : {}),
       patentCliffAnalysis: {
         nextExpiration: nextPatentExpiration,
         allPatentsExpire,
         exclusivityExpires,
-        genericEntryEstimate,
+        latestListedExpiry,
+        genericEntryEstimate: latestListedExpiry,
         yearsUntilLOE,
+        disclaimer:
+          'Reflects latest active non-delisted Orange Book patent or exclusivity expiration across matched NDA(s). Does not account for patent litigation, settlements, licenses, or Paragraph IV challenges.',
       },
-      patents: windowPatents.map((p) => ({
-        no: p.patentNo,
-        expires: p.patentExpireDate,
-        use: p.patentUseCode,
-      })),
+      patents: windowPatents.map((p) => {
+        const codes = Array.from(p.useCodes);
+        return {
+          no: p.no,
+          applNo: p.applNo,
+          expires: p.expires,
+          use: codes.join(', '),
+          useCodes: codes,
+          productNos: Array.from(p.productNos),
+          drugSubstanceFlag: p.drugSubstanceFlag,
+          drugProductFlag: p.drugProductFlag,
+        };
+      }),
       exclusivity: windowExclusivities.map((e) => ({
-        code: e.exclusivityCode,
-        expires: e.exclusivityDate,
+        code: e.code,
+        applNo: e.applNo,
+        expires: e.expires,
       })),
     };
   }
@@ -738,8 +990,17 @@ export class OrangePurpleBookService {
     const db = this.getDb();
     const ftsQuery = sanitizeFtsQuery(drugName);
     if (!ftsQuery) {
-      return { referenceProduct: null, biosimilars: [], totalCount: 0 };
+      return { referenceProduct: null, referenceProducts: [], biosimilars: [], totalCount: 0, totalMatching: 0, isTruncated: false };
     }
+
+    const countRow = db
+      .prepare(`
+        SELECT COUNT(*) AS cnt FROM biologics b
+        JOIN biologics_fts fts ON b.id = fts.rowid
+        WHERE biologics_fts MATCH ?
+      `)
+      .get(ftsQuery) as { cnt: number };
+    const totalMatching = Number(countRow?.cnt ?? 0);
 
     const query = `
       SELECT b.* FROM biologics b
@@ -752,30 +1013,101 @@ export class OrangePurpleBookService {
     const rows = db.prepare(query).all(ftsQuery) as Array<Record<string, any>>;
     const converted = rows.map(convertBiologic);
 
-    const referenceProduct = converted.find((b) => b.biosimilar === 'No') || null;
+    const referenceProducts = converted.filter((b) => b.biosimilar === 'No');
+    const referenceProduct = referenceProducts[0] || null;
     const biosimilars = converted.filter((b) => b.biosimilar === 'Yes');
 
     return {
       referenceProduct,
+      referenceProducts,
       biosimilars,
       totalCount: converted.length,
+      totalMatching,
+      isTruncated: totalMatching > converted.length,
     };
   }
 
   /**
-   * Get biosimilar interchangeability information
+   * Get biosimilar interchangeability information grouped by reference-product family.
+   * Prevents unrelated biosimilars (e.g. from an applicant-name search like "Pfizer")
+   * from being merged under a single reference product.
    */
   getBiosimilarInterchangeability(referenceProductName: string): BiosimilarInterchangeabilityResult {
-    const result = this.searchPurpleBook(referenceProductName);
+    this.assertPurpleBookAvailable();
+    const db = this.getDb();
+    const normalized = referenceProductName.trim().toUpperCase();
 
-    const interchangeableBiosimilars = result.biosimilars.filter((b) => b.interchangeable === 'Yes');
-    const similarButNotInterchangeable = result.biosimilars.filter((b) => b.interchangeable === 'No');
+    const groupAndBuildResult = (
+      biosimilars: PurpleBookBiologic[],
+      fallbackRefName: string
+    ): BiosimilarInterchangeabilityResult => {
+      const familyMap = new Map<string, PurpleBookBiologic[]>();
+      for (const b of biosimilars) {
+        const familyKey = (
+          b.referenceProductProprietaryName ||
+          b.referenceProductProperName ||
+          'Unknown Reference Product'
+        ).trim();
+        const list = familyMap.get(familyKey) || [];
+        list.push(b);
+        familyMap.set(familyKey, list);
+      }
 
-    return {
-      referenceProduct: result.referenceProduct?.proprietaryName || referenceProductName,
-      interchangeableBiosimilars,
-      similarButNotInterchangeable,
+      if (familyMap.size > 1) {
+        const families = Array.from(familyMap.entries())
+          .map(([refName, items]) => ({
+            referenceProduct: refName,
+            interchangeableCount: items.filter((b) => b.interchangeable === 'Yes').length,
+            biosimilarCount: items.length,
+          }))
+          .sort((a, b) => b.biosimilarCount - a.biosimilarCount);
+
+        return {
+          referenceProduct: referenceProductName,
+          ambiguous: true,
+          referenceProductFamilies: families,
+          interchangeableBiosimilars: [],
+          similarButNotInterchangeable: [],
+        };
+      }
+
+      const singleFamilyEntry = familyMap.entries().next().value as [string, PurpleBookBiologic[]] | undefined;
+      const items = singleFamilyEntry ? singleFamilyEntry[1] : [];
+      const resolvedRefName = singleFamilyEntry?.[0] || fallbackRefName;
+
+      return {
+        referenceProduct: resolvedRefName,
+        ambiguous: false,
+        interchangeableBiosimilars: items.filter((b) => b.interchangeable === 'Yes'),
+        similarButNotInterchangeable: items.filter((b) => b.interchangeable !== 'Yes'),
+      };
     };
+
+    // 1. Try direct reference-product match first (exact proprietary or proper name),
+    // still applying family grouping so proper names with multiple reference products
+    // (e.g. denosumab -> Prolia & Xgeva; golimumab -> Simponi & Simponi Aria) are disambiguated.
+    const directBiosimilarRows = db
+      .prepare(`
+        SELECT * FROM biologics
+        WHERE biosimilar = 'Yes'
+          AND (
+            UPPER(reference_product_proprietary_name) = ?
+            OR UPPER(reference_product_proper_name) = ?
+          )
+        ORDER BY interchangeable DESC, proprietary_name, strength
+      `)
+      .all(normalized, normalized) as Array<Record<string, any>>;
+
+    if (directBiosimilarRows.length > 0) {
+      return groupAndBuildResult(directBiosimilarRows.map(convertBiologic), referenceProductName);
+    }
+
+    // 2. Fall back to FTS search and apply the same reference-product family grouping
+    const result = this.searchPurpleBook(referenceProductName);
+    return groupAndBuildResult(
+      result.biosimilars,
+      result.referenceProduct?.proprietaryName || referenceProductName
+    );
   }
 
   getMetadata(): DatabaseMetadata | null {

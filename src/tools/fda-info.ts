@@ -6,7 +6,7 @@ import { BaseTool, CancellationToken } from './base.js';
 import { FdaRequestParams } from '../types/fda.js';
 import { McpFdaRequestParamsSchema } from '../types/mcp-schemas.js';
 import { ToolExecutionResult } from '../types/index.js';
-import { FdaApiClient } from '../api/client.js';
+import { FdaApiClient, getProvidedFaersFilters } from '../api/client.js';
 import { cacheService } from '../utils/cache.js';
 import { toolRateLimiter } from '../utils/rate-limiter.js';
 import { logger } from '../logging/index.js';
@@ -192,49 +192,49 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
     const startTime = Date.now();
 
     try {
-      // Check if this is an Orange/Purple Book method
+      // Reject FAERS-only filters on Orange/Purple Book methods before dispatch or DB init
+      const providedFaersFilters = getProvidedFaersFilters(params);
       if (this.isOrangePurpleBookMethod(params.method)) {
+        if (providedFaersFilters.length > 0) {
+          throw errorHandler.handleValidationError([
+            `Adverse event filter(s) [${providedFaersFilters.join(', ')}] are not supported for ${params.method}`
+          ], requestId);
+        }
         return await this.executeOrangePurpleBookMethod(params, requestId, startTime, cancellationToken);
       }
+
+      // Normalize default search_type by method (device lookups default to device_registration)
+      const normalizedParams: FdaRequestParams = {
+        ...params,
+        search_type: params.search_type || (params.method === 'lookup_device' ? 'device_registration' : 'general')
+      };
 
       // Check for cancellation early
       if (cancellationToken?.isCancelled) {
         throw new Error(`Operation cancelled: ${cancellationToken.reason || 'No reason provided'}`);
       }
 
-      // Apply rate limiting
+      // Validate search parameters before checking cache or consuming rate limit
       this.reportProgress(requestId, {
         requestId,
-        stage: 'rate_limiting',
-        progress: 30,
-        message: 'Checking rate limits',
+        stage: 'validation',
+        progress: 20,
+        message: 'Validating search parameters',
         timestamp: new Date().toISOString()
       });
 
-      const rateLimitInfo = toolRateLimiter.consume('fda_api', requestId);
-      if (rateLimitInfo.isExceeded) {
-        throw errorHandler.handleRateLimitError(
-          rateLimitInfo.limit,
-          60000, // 1 minute window
-          requestId
-        );
-      }
+      this.validateSearchParams(normalizedParams);
 
-      // Check for cancellation after rate limiting
-      if (cancellationToken?.isCancelled) {
-        throw new Error(`Operation cancelled after rate limiting: ${cancellationToken.reason || 'No reason provided'}`);
-      }
-
-      // Check cache first
+      // Check cache BEFORE consuming upstream rate limit
       this.reportProgress(requestId, {
         requestId,
         stage: 'cache_check',
-        progress: 40,
+        progress: 35,
         message: 'Checking cache for existing results',
         timestamp: new Date().toISOString()
       });
 
-      const cacheKey = this.buildCacheKey(params);
+      const cacheKey = this.buildCacheKey(normalizedParams);
       const cachedResult = cacheService.get(cacheKey, requestId);
       if (cachedResult) {
         this.reportProgress(requestId, {
@@ -256,19 +256,26 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
         };
       }
 
-      // Log tool execution
-      logger.toolExecution(this.toolName, params as any, requestId);
-
-      // Validate search parameters
+      // Apply rate limiting only for uncached upstream requests
       this.reportProgress(requestId, {
         requestId,
-        stage: 'validation',
-        progress: 50,
-        message: 'Validating search parameters',
+        stage: 'rate_limiting',
+        progress: 45,
+        message: 'Checking rate limits',
         timestamp: new Date().toISOString()
       });
 
-      this.validateSearchParams(params);
+      const rateLimitInfo = toolRateLimiter.consume('fda_api', requestId);
+      if (rateLimitInfo.isExceeded) {
+        throw errorHandler.handleRateLimitError(
+          rateLimitInfo.limit,
+          60000, // 1 minute window
+          requestId
+        );
+      }
+
+      // Log tool execution
+      logger.toolExecution(this.toolName, normalizedParams as any, requestId);
 
       // Check for cancellation before API call
       if (cancellationToken?.isCancelled) {
@@ -284,7 +291,7 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
         timestamp: new Date().toISOString()
       });
 
-      const apiResponse = await this.apiClient.search(params, requestId);
+      const apiResponse = await this.apiClient.search(normalizedParams, requestId);
 
       // Check for cancellation after API call
       if (cancellationToken?.isCancelled) {
@@ -300,7 +307,7 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
         timestamp: new Date().toISOString()
       });
 
-      const processedData = this.processApiResponse(apiResponse as any, params);
+      const processedData = this.processApiResponse(apiResponse as any, normalizedParams);
 
       // Cache the result
       this.reportProgress(requestId, {
@@ -372,7 +379,7 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
 
     // Validate method and search_type compatibility
     if (params.method === 'lookup_drug') {
-      const validDrugTypes = ['general', 'label', 'adverse_events', 'recalls', 'shortages'];
+      const validDrugTypes = ['general', 'label', 'adverse_events', 'recalls', 'shortages', 'substance'];
       if (params.search_type && !validDrugTypes.includes(params.search_type)) {
         errors.push(`Invalid search_type for drug lookup: ${params.search_type}`);
       }
@@ -386,6 +393,14 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
       }
     }
 
+    // Validate FAERS filter compatibility before rate limiting or API call
+    const providedFaersFilters = getProvidedFaersFilters(params);
+    if (providedFaersFilters.length > 0 && params.search_type !== 'adverse_events') {
+      errors.push(
+        `Adverse event filter(s) [${providedFaersFilters.join(', ')}] are only supported when search_type is "adverse_events" (got "${params.search_type || 'general'}")`
+      );
+    }
+
     // Validate limit bounds
     if (params.limit !== undefined && (params.limit < 1 || params.limit > 100)) {
       errors.push('Limit must be between 1 and 100');
@@ -397,49 +412,67 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
   }
 
   private processApiResponse(apiResponse: Record<string, unknown>, params: FdaRequestParams): Record<string, unknown> {
-    logger.debug(`ProcessApiResponse input: ${JSON.stringify(apiResponse).substring(0, 200)}...`, {}, { component: 'FDA_INFO_TOOL' });
+    const isCountQuery = Boolean(params.count);
+    const results = Array.isArray(apiResponse.results) ? apiResponse.results : [];
+    const meta = (apiResponse.metadata as { total?: number; skip?: number; limit?: number } | undefined) || {};
+    const total = typeof meta.total === 'number' ? meta.total : results.length;
+    const skip = typeof meta.skip === 'number' ? meta.skip : (params.skip || 0);
 
-    const processed = {
+    const processed: Record<string, unknown> = {
       ...apiResponse,
       search_parameters: {
         method: params.method,
         search_term: params.search_term,
         search_type: params.search_type || 'general',
-        limit: params.limit || 10
+        limit: params.limit || 10,
+        ...(params.skip ? { skip: params.skip } : {}),
+        ...(params.count ? { count: params.count } : {})
       },
       summary: this.generateSummary(apiResponse, params)
     };
 
-    // Add enhanced metadata
-    if (apiResponse.results && Array.isArray(apiResponse.results)) {
-      (processed as any).enhanced_metadata = {
-        result_count: apiResponse.results.length,
-        has_more_results: apiResponse.results.length === (params.limit || 10),
-        search_categories: this.categorizeResults(apiResponse.results, params.method),
-        data_quality_score: this.calculateDataQuality(apiResponse.results)
+    if (isCountQuery) {
+      processed.enhanced_metadata = {
+        result_type: 'count_aggregation',
+        bucket_count: results.length,
+        count_field: params.count
+      };
+    } else {
+      processed.enhanced_metadata = {
+        result_count: results.length,
+        total_matching: total,
+        has_more_results: skip + results.length < total,
+        search_categories: this.categorizeResults(results as Record<string, unknown>[], params.method),
+        data_quality_score: this.calculateDataQuality(results as Record<string, unknown>[])
       };
     }
 
-    logger.debug(`ProcessApiResponse output: ${JSON.stringify(processed).substring(0, 200)}...`, {}, { component: 'FDA_INFO_TOOL' });
     return processed;
   }
 
   private generateSummary(apiResponse: Record<string, unknown>, params: FdaRequestParams): string {
     const resultCount = (apiResponse.results as any)?.length || 0;
-    const totalResults = (apiResponse.metadata as any)?.total || resultCount;
+    const totalResults = (apiResponse.metadata as any)?.total ?? resultCount;
     const searchType = params.search_type || 'general';
     const entity = params.method === 'lookup_drug' ? 'drugs' : 'devices';
+
+    if (params.count) {
+      if (resultCount === 0) {
+        return `No count buckets found for "${params.search_term}" grouped by ${params.count} in ${searchType} search.`;
+      }
+      return `Returned ${resultCount} count buckets grouped by ${params.count} for "${params.search_term}" in ${searchType} search.`;
+    }
 
     if (resultCount === 0) {
       return `No ${entity} found matching "${params.search_term}" in ${searchType} search.`;
     }
 
-    if (resultCount === 1) {
+    if (resultCount === 1 && totalResults <= 1) {
       return `Found 1 ${entity.slice(0, -1)} matching "${params.search_term}" in ${searchType} search.`;
     }
 
     if (totalResults > resultCount) {
-      return `Found ${resultCount} of ${totalResults} ${entity} matching "${params.search_term}" in ${searchType} search. Use limit parameter to see more results.`;
+      return `Found ${resultCount} of ${totalResults} ${entity} matching "${params.search_term}" in ${searchType} search. Use limit or skip parameters to paginate.`;
     }
 
     return `Found ${resultCount} ${entity} matching "${params.search_term}" in ${searchType} search.`;
