@@ -107,8 +107,12 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
    * Register this tool with the MCP server
    */
   register(server: McpServer): void {
-    // Extract the shape from the Zod schema
-    const schemaShape = 'shape' in this.schema ? this.schema.shape : {};
+    // Unwrap ZodEffects (e.g. from .superRefine()) so MCP registration publishes the full parameter shape
+    let base: z.ZodTypeAny = this.schema;
+    while (base instanceof z.ZodEffects) {
+      base = base.innerType();
+    }
+    const schemaShape = base instanceof z.ZodObject ? base.shape : {};
 
     (server as any).tool(
       this.toolName,

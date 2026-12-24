@@ -55,6 +55,24 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
         throw new Error(`Operation cancelled: ${cancellationToken.reason || 'No reason provided'}`);
       }
 
+      // Validate method-specific required parameters before initializing DB
+      const drugQuery = (params.drug_name || params.search_term || '').trim();
+      const ndaQuery = (params.nda_number || params.search_term || '').trim();
+      const refQuery = (params.reference_product || params.drug_name || params.search_term || '').trim();
+
+      if (params.method === 'get_patent_exclusivity' && !ndaQuery) {
+        throw new Error('nda_number is required for get_patent_exclusivity');
+      }
+      if (params.method === 'get_biosimilar_interchangeability' && !refQuery) {
+        throw new Error('reference_product, drug_name, or search_term is required for get_biosimilar_interchangeability');
+      }
+      if (
+        ['search_orange_book', 'get_therapeutic_equivalents', 'analyze_patent_cliff', 'search_purple_book'].includes(params.method) &&
+        !drugQuery
+      ) {
+        throw new Error(`drug_name or search_term is required for ${params.method}`);
+      }
+
       const service = getOrangePurpleBookService();
 
       // Ensure database is ready (will download on first use)
@@ -87,41 +105,32 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
       switch (params.method) {
         case 'search_orange_book':
           result = service.searchOrangeBook(
-            params.drug_name || params.search_term,
+            drugQuery,
             params.include_generics ?? true
           );
           break;
 
         case 'get_therapeutic_equivalents':
-          result = service.getTherapeuticEquivalents(
-            params.drug_name || params.search_term
-          );
+          result = service.getTherapeuticEquivalents(drugQuery);
           break;
 
         case 'get_patent_exclusivity':
-          if (!params.nda_number) {
-            throw new Error('nda_number is required for get_patent_exclusivity');
-          }
-          result = service.getPatentExclusivity(params.nda_number);
+          result = service.getPatentExclusivity(ndaQuery);
           break;
 
         case 'analyze_patent_cliff':
           result = service.analyzePatentCliff(
-            params.drug_name || params.search_term,
+            drugQuery,
             params.years_ahead ?? 5
           );
           break;
 
         case 'search_purple_book':
-          result = service.searchPurpleBook(
-            params.drug_name || params.search_term
-          );
+          result = service.searchPurpleBook(drugQuery);
           break;
 
         case 'get_biosimilar_interchangeability':
-          result = service.getBiosimilarInterchangeability(
-            params.reference_product || params.drug_name || params.search_term
-          );
+          result = service.getBiosimilarInterchangeability(refQuery);
           break;
 
         default:
@@ -373,14 +382,15 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
 
   private validateSearchParams(params: FdaRequestParams): void {
     const errors: string[] = [];
+    const searchTerm = params.search_term || '';
 
     // Validate search term length
-    if (params.search_term.length > 500) {
+    if (searchTerm.length > 500) {
       errors.push('Search term must be 500 characters or less');
     }
 
     // Validate search term is not empty after trimming
-    if (!params.search_term.trim()) {
+    if (!searchTerm.trim()) {
       errors.push('Search term cannot be empty');
     }
 

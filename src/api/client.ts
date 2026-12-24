@@ -37,8 +37,8 @@ export class FdaApiClient {
 
   constructor(options: ApiClientOptions = {}) {
     this.baseUrl = config.getApiBaseUrl();
-    this.timeout = options.timeout || config.getRequestTimeout();
-    this.retryAttempts = options.retryAttempts || config.getRetryAttempts();
+    this.timeout = options.timeout ?? config.getRequestTimeout();
+    this.retryAttempts = options.retryAttempts ?? config.getRetryAttempts();
     this.userAgent = options.userAgent || `fda-mcp-server/${config.getConfig().version}`;
     this.deduplicationEnabled = options.deduplicationEnabled ?? true;
     this.ongoingRequests = new Map();
@@ -60,7 +60,7 @@ export class FdaApiClient {
   }
 
   private buildSearchQuery(params: FdaRequestParams): string {
-    const { search_term, search_type = 'general', method } = params;
+    const { search_term = '', search_type = 'general', method } = params;
 
     // Check if this is a complex query (contains FDA query syntax)
     const isComplex = this.isComplexQuery(search_term);
@@ -281,7 +281,9 @@ export class FdaApiClient {
   ): Promise<Response> {
     const controller = new AbortController();
     const timeoutMs = options.timeout || this.timeout;
+    let timedOut = false;
     const timeoutId = setTimeout(() => {
+      timedOut = true;
       controller.abort();
       logger.warn(`Request timeout after ${timeoutMs}ms`, { url }, {
         component: 'FDA_API_CLIENT',
@@ -306,10 +308,14 @@ export class FdaApiClient {
       logger.debug(`FDA API URL: ${url} (timeout: ${timeoutMs}ms)`, {}, { component: 'FDA_API_CLIENT', requestId });
       const startTime = Date.now();
 
+      const signal = options.signal
+        ? AbortSignal.any([options.signal, controller.signal])
+        : controller.signal;
+
       const response = await fetch(url, {
         method: 'GET',
         headers,
-        signal: options.signal || controller.signal
+        signal
       });
 
       const duration = Date.now() - startTime;
@@ -317,13 +323,22 @@ export class FdaApiClient {
 
       return response;
     } catch (error) {
-      // Enhanced timeout error handling
-      if (error instanceof Error && (error.name === 'AbortError' || error.message.includes('aborted'))) {
+      if (timedOut) {
         throw errorHandler.createError(
           FdaErrorType.TIMEOUT_ERROR,
           `Request timeout after ${timeoutMs}ms`,
           'FDA_TIMEOUT',
           { url, timeoutMs },
+          undefined,
+          requestId
+        );
+      }
+      if (options.signal?.aborted) {
+        throw errorHandler.createError(
+          FdaErrorType.API_ERROR,
+          'Request cancelled by caller',
+          'OPERATION_CANCELLED',
+          { url },
           undefined,
           requestId
         );
@@ -521,7 +536,7 @@ export class FdaApiClient {
 
     return {
       success: true,
-      query: params.search_term,
+      query: params.search_term || '',
       search_type: params.search_type || 'general',
       total_results: (meta.results as { total?: number })?.total || results.length,
       results: results,

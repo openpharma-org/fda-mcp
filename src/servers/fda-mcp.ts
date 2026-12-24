@@ -38,6 +38,7 @@ export class FdaMcpServer {
   constructor() {
     this.startTime = new Date();
     this.lifecycleManager = new FdaLifecycleManager();
+    const caps = this.lifecycleManager.getServerCapabilities();
     this.server = new McpServer(
       {
         name: config.getConfig().name,
@@ -45,7 +46,18 @@ export class FdaMcpServer {
         description: 'FDA MCP Server for drug and device information lookup with comprehensive safety and regulatory intelligence'
       },
       {
-        capabilities: this.lifecycleManager.getServerCapabilities()
+        capabilities: {
+          tools: caps.tools,
+          prompts: caps.prompts,
+          resources: caps.resources,
+          logging: caps.logging,
+          completions: caps.completions,
+          experimental: caps.experimental
+            ? Object.fromEntries(
+                Object.entries(caps.experimental).map(([k, v]) => [k, { enabled: Boolean(v) }])
+              )
+            : undefined
+        }
       }
     );
 
