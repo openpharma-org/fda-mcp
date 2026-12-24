@@ -61,6 +61,9 @@ export interface OrangeBookRawData {
 export interface PurpleBookBiologic {
   id?: number;
   blaNumber: string;
+  productNumber?: string;
+  productPresentation?: string;
+  licenseType?: string;
   properName: string;
   proprietaryName: string;
   dateOfLicensure: string;
@@ -90,12 +93,25 @@ export interface OrangeBookSearchResult {
   brandProducts: OrangeBookProduct[];
   genericProducts: OrangeBookProduct[];
   totalCount: number;
+  returnedCount?: number;
+  totalMatching?: number;
+  isTruncated?: boolean;
 }
 
 export interface TherapeuticEquivalentsResult {
   referenceListedDrug: OrangeBookProduct | null;
-  teRatedGenerics: OrangeBookProduct[]; // AB-rated (substitutable)
-  nonTeGenerics: OrangeBookProduct[]; // Non-AB rated
+  matchedFormulation?: {
+    ingredient: string;
+    dosageForm: string;
+    route: string;
+    strength: string;
+    teCode: string;
+  } | null;
+  teRatedGenerics: OrangeBookProduct[]; // A-rated matching formulation, route, strength, and TE group
+  otherStrengthTeRatedGenerics?: OrangeBookProduct[]; // A-rated matching formulation, route, and TE group at other strengths
+  otherTeGroupGenerics?: OrangeBookProduct[]; // A-rated matching formulation/route but different numbered TE group (e.g. AB1 vs AB2)
+  nonTeGenerics: OrangeBookProduct[]; // Non-A-rated or unrated matching formulation & route
+  otherFormulationGenerics?: OrangeBookProduct[]; // Same ingredient but different dosage form / route
 }
 
 export interface PatentExclusivityResult {
@@ -111,32 +127,55 @@ export interface PatentExclusivityResult {
 
 export interface PatentCliffAnalysis {
   drug: string;
+  applicationsAnalyzed?: Array<{
+    applType: string;
+    applNo: string;
+    tradeName: string;
+  }>;
+  otherMatchingBrands?: string[];
   patentCliffAnalysis: {
     nextExpiration: string | null;
     allPatentsExpire: string | null;
     exclusivityExpires: string | null;
+    latestListedExpiry: string | null;
     genericEntryEstimate: string | null;
     yearsUntilLOE: number | null;
+    disclaimer: string;
   };
   patents: Array<{
     no: string;
+    applNo?: string;
     expires: string;
     use: string;
+    useCodes?: string[];
+    productNos?: string[];
+    drugSubstanceFlag?: string;
+    drugProductFlag?: string;
   }>;
   exclusivity: Array<{
     code: string;
+    applNo?: string;
     expires: string;
   }>;
 }
 
 export interface PurpleBookSearchResult {
   referenceProduct: PurpleBookBiologic | null;
+  referenceProducts?: PurpleBookBiologic[];
   biosimilars: PurpleBookBiologic[];
   totalCount: number;
+  totalMatching?: number;
+  isTruncated?: boolean;
 }
 
 export interface BiosimilarInterchangeabilityResult {
   referenceProduct: string;
+  ambiguous?: boolean;
+  referenceProductFamilies?: Array<{
+    referenceProduct: string;
+    interchangeableCount: number;
+    biosimilarCount: number;
+  }>;
   interchangeableBiosimilars: PurpleBookBiologic[];
   similarButNotInterchangeable: PurpleBookBiologic[];
 }
@@ -147,8 +186,10 @@ export interface BiosimilarInterchangeabilityResult {
 
 export interface DatabaseMetadata {
   version: string;
+  schemaVersion?: string;
   orangeBookDate: string;
   purpleBookDate: string;
+  purpleBookStatus?: 'ok' | 'stale' | 'unavailable';
   createdAt: string;
   updatedAt: string;
 }

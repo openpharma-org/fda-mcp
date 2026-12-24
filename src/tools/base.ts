@@ -31,17 +31,31 @@ export interface ToolProgress {
 export interface CancellationToken {
   isCancelled: boolean;
   reason?: string;
+  signal: AbortSignal;
   cancel(reason?: string): void;
   onCancel(callback: (reason?: string) => void): void;
 }
 
 /**
- * Implementation of cancellation token
+ * Implementation of cancellation token backed by AbortController
  */
 export class ToolCancellationToken implements CancellationToken {
   private _cancelled = false;
   private _reason?: string;
   private _callbacks: Array<(reason?: string) => void> = [];
+  private _controller = new AbortController();
+
+  constructor(parentSignal?: AbortSignal) {
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        this.cancel('Client cancelled request');
+      } else {
+        parentSignal.addEventListener('abort', () => {
+          this.cancel('Client cancelled request');
+        }, { once: true });
+      }
+    }
+  }
 
   get isCancelled(): boolean {
     return this._cancelled;
@@ -51,17 +65,22 @@ export class ToolCancellationToken implements CancellationToken {
     return this._reason;
   }
 
+  get signal(): AbortSignal {
+    return this._controller.signal;
+  }
+
   cancel(reason?: string): void {
     if (this._cancelled) return;
 
     this._cancelled = true;
     this._reason = reason;
+    this._controller.abort(reason);
 
     // Notify all callbacks
     this._callbacks.forEach(callback => {
       try {
         callback(reason);
-      } catch (_error) {
+      } catch {
         // Ignore callback errors to prevent cascading failures
       }
     });
@@ -107,15 +126,19 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
    * Register this tool with the MCP server
    */
   register(server: McpServer): void {
-    // Extract the shape from the Zod schema
-    const schemaShape = 'shape' in this.schema ? this.schema.shape : {};
+    // Unwrap ZodEffects (e.g. from .superRefine()) so MCP registration publishes the full parameter shape
+    let base: z.ZodTypeAny = this.schema;
+    while (base instanceof z.ZodEffects) {
+      base = base.innerType();
+    }
+    const schemaShape = base instanceof z.ZodObject ? base.shape : {};
 
     (server as any).tool(
       this.toolName,
       this.description,
       schemaShape,
-      async (args: any) => {
-        return this.safeExecute(args);
+      async (args: any, extra?: { signal?: AbortSignal }) => {
+        return this.safeExecute(args, extra?.signal);
       }
     );
   }
@@ -123,10 +146,10 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
   /**
    * Safely execute the tool with error handling and validation
    */
-  private async safeExecute(params: unknown): Promise<ServerResult> {
+  private async safeExecute(params: unknown, parentSignal?: AbortSignal): Promise<ServerResult> {
     const requestId = createRequestId();
     const startTime = Date.now();
-    const cancellationToken = new ToolCancellationToken();
+    const cancellationToken = new ToolCancellationToken(parentSignal);
 
     // Register the operation for potential cancellation
     this.activeOperations.set(requestId, cancellationToken);
@@ -280,7 +303,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
     if (callback) {
       try {
         callback(progress);
-      } catch (_error) {
+      } catch {
         // Ignore callback errors
       }
     }
@@ -343,7 +366,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
               timestamp: new Date().toISOString(),
               mcpSpecVersion: '2025-06-18'
             }
-          }, null, 2)
+          })
         }
       ]
     };
@@ -358,6 +381,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
     requestId?: string
   ): ServerResult {
     return {
+      isError: true,
       content: [
         {
           type: 'text',
@@ -366,7 +390,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
             error,
             code,
             requestId
-          }, null, 2)
+          })
         }
       ]
     };

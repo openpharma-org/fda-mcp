@@ -5,14 +5,24 @@
 import axios from 'axios';
 import fs from 'fs';
 import path from 'path';
+import { pipeline } from 'node:stream/promises';
 import type { DownloadProgress } from '../../types/orange-purple-book/index.js';
 import { logger } from '../../logging/index.js';
 
 const ORANGE_BOOK_URL = 'https://www.fda.gov/media/76860/download';
-const PURPLE_BOOK_URL_TEMPLATE = 'https://purplebooksearch.fda.gov/files/{year}/purplebook-search-{month}-data-download.xlsx';
+const PURPLE_BOOK_DOWNLOADS_PAGE = 'https://purplebooksearch.fda.gov/downloads';
+const PURPLE_BOOK_CSV_TEMPLATE =
+  'https://www.accessdata.fda.gov/drugsatfda_docs/PurpleBook/{year}/purplebook-search-{month}-data-download.csv';
+
+const MONTHS = [
+  'january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december',
+];
+
+const USER_AGENT = 'Mozilla/5.0 (compatible; fda-mcp-server/1.0)';
 
 /**
- * Download file with progress tracking
+ * Download file with progress tracking and safe stream cleanup
  */
 export async function downloadWithProgress(
   url: string,
@@ -24,25 +34,29 @@ export async function downloadWithProgress(
 
   const response = await axios.get(url, {
     responseType: 'stream',
-    timeout: 120000, // 2 minutes
+    timeout: 60000,
     maxRedirects: 5,
-    validateStatus: (status) => status === 200, // Only 200 is success
+    headers: { 'User-Agent': USER_AGENT },
+    validateStatus: (status) => status === 200,
   });
 
-  // Check content type for Purple Book
-  const contentType = response.headers['content-type'] || '';
-  if (name === 'Purple Book' && !contentType.includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') && !contentType.includes('application/vnd.ms-excel')) {
-    throw new Error(`Invalid content type: ${contentType}. Expected Excel file.`);
+  const contentType = String(response.headers['content-type'] || '').toLowerCase();
+  if (name === 'Purple Book' && contentType.includes('text/html')) {
+    response.data.destroy();
+    throw new Error(`Invalid content type for Purple Book: ${contentType}`);
+  }
+  if (name === 'Orange Book' && contentType.includes('text/html')) {
+    response.data.destroy();
+    throw new Error(`Invalid content type for Orange Book: ${contentType}`);
   }
 
-  const totalSize = parseInt(response.headers['content-length'] || '0', 10);
+  const totalSize = parseInt(String(response.headers['content-length'] || '0'), 10);
   let downloadedSize = 0;
-
-  const writer = fs.createWriteStream(outputPath);
+  let lastLoggedBucket = -1;
 
   response.data.on('data', (chunk: Buffer) => {
     downloadedSize += chunk.length;
-    const percent = totalSize > 0 ? Math.round((downloadedSize / totalSize) * 100) : 0;
+    const percent = totalSize > 0 ? Math.min(100, Math.round((downloadedSize / totalSize) * 100)) : 0;
 
     if (onProgress) {
       onProgress({
@@ -53,24 +67,30 @@ export async function downloadWithProgress(
       });
     }
 
-    // Log progress every 10%
-    if (percent % 10 === 0 && downloadedSize > 0) {
-      const progressBar = '█'.repeat(percent / 10) + '░'.repeat(10 - percent / 10);
-      logger.info(`📊 ${name}: ${progressBar} ${percent}% (${(downloadedSize / 1024 / 1024).toFixed(1)} MB / ${(totalSize / 1024 / 1024).toFixed(1)} MB)`);
+    const bucket = Math.floor(percent / 20);
+    if (totalSize > 0 && bucket > lastLoggedBucket && bucket <= 5) {
+      lastLoggedBucket = bucket;
+      logger.info(`Downloading ${name}: ${percent}% (${(downloadedSize / 1024 / 1024).toFixed(1)} MB)`);
     }
   });
 
-  response.data.pipe(writer);
+  const writer = fs.createWriteStream(outputPath);
 
-  return new Promise((resolve, reject) => {
-    writer.on('finish', () => {
-      logger.info(`✓ ${name} downloaded successfully`, {
-        size: `${(downloadedSize / 1024 / 1024).toFixed(1)} MB`,
-      });
-      resolve();
+  try {
+    await pipeline(response.data, writer);
+    logger.info(`${name} downloaded successfully`, {
+      size: `${(downloadedSize / 1024 / 1024).toFixed(1)} MB`,
     });
-    writer.on('error', reject);
-  });
+  } catch (error) {
+    try {
+      if (fs.existsSync(outputPath)) {
+        fs.unlinkSync(outputPath);
+      }
+    } catch {
+      // Ignore cleanup error
+    }
+    throw error;
+  }
 }
 
 /**
@@ -80,90 +100,113 @@ export async function downloadOrangeBook(
   outputPath: string,
   onProgress?: (progress: DownloadProgress) => void
 ): Promise<void> {
-  await downloadWithProgress(
-    ORANGE_BOOK_URL,
-    outputPath,
-    'Orange Book',
-    onProgress
-  );
+  await downloadWithProgress(ORANGE_BOOK_URL, outputPath, 'Orange Book', onProgress);
 }
 
 /**
- * Download Purple Book Excel file
- * Tries recent months in reverse chronological order starting from current month
+ * Discover candidate Purple Book CSV URLs from FDA's downloads page, sorted newest-first
+ */
+export function extractPurpleBookCsvUrls(html: string): string[] {
+  const regex = /https:\/\/[^\s"'<>]+?\/(\d{4})\/purplebook-search-([a-zA-Z]+)-data-download\.csv/gi;
+  const seen = new Map<string, { url: string; year: number; month: number }>();
+
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(html)) !== null) {
+    const url = match[0];
+    const year = parseInt(match[1], 10);
+    const monthIdx = MONTHS.indexOf(match[2].toLowerCase());
+    if (monthIdx === -1) continue;
+    const key = `${year}-${monthIdx}`;
+    if (!seen.has(key)) {
+      seen.set(key, { url, year, month: monthIdx });
+    }
+  }
+
+  return Array.from(seen.values())
+    .sort((a, b) => (b.year - a.year) || (b.month - a.month))
+    .map((entry) => entry.url);
+}
+
+/**
+ * Download Purple Book CSV file.
+ * First discovers the newest CSV from FDA's downloads page; falls back to probing
+ * recent months on accessdata.fda.gov with capitalized and lowercase month names.
  */
 export async function downloadPurpleBook(
   outputPath: string,
   onProgress?: (progress: DownloadProgress) => void
-): Promise<void> {
-  const allMonths = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+): Promise<string> {
+  let candidateUrls: string[] = [];
 
-  const now = new Date();
-  const currentYear = now.getFullYear();
-  const currentMonthIndex = now.getMonth(); // 0-11
+  try {
+    const pageResp = await axios.get<string>(PURPLE_BOOK_DOWNLOADS_PAGE, {
+      timeout: 20000,
+      headers: { 'User-Agent': USER_AGENT },
+      validateStatus: (status) => status === 200,
+    });
+    candidateUrls = extractPurpleBookCsvUrls(pageResp.data).slice(0, 6);
+  } catch (error) {
+    logger.warn('Could not scrape Purple Book downloads page; falling back to URL probe', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 
-  let lastError: Error | null = null;
-
-  // Start from current month and work backwards through current year
-  for (let i = currentMonthIndex; i >= 0; i--) {
-    const month = allMonths[i];
-    const url = PURPLE_BOOK_URL_TEMPLATE
-      .replace('{year}', currentYear.toString())
-      .replace('{month}', month);
-
-    try {
-      await downloadWithProgress(url, outputPath, 'Purple Book', onProgress);
-      return; // Success!
-    } catch (error) {
-      lastError = error as Error;
-      continue;
+  if (candidateUrls.length === 0) {
+    const now = new Date();
+    for (let offset = 0; offset < 6; offset++) {
+      const d = new Date(now.getFullYear(), now.getMonth() - offset, 1);
+      const year = String(d.getFullYear());
+      const lower = MONTHS[d.getMonth()];
+      const cap = lower.charAt(0).toUpperCase() + lower.slice(1);
+      candidateUrls.push(
+        PURPLE_BOOK_CSV_TEMPLATE.replace('{year}', year).replace('{month}', cap),
+        PURPLE_BOOK_CSV_TEMPLATE.replace('{year}', year).replace('{month}', lower)
+      );
     }
   }
 
-  // If current year failed, try all months of previous year
-  const prevYear = currentYear - 1;
-  for (let i = 11; i >= 0; i--) {
-    const month = allMonths[i];
-    const url = PURPLE_BOOK_URL_TEMPLATE
-      .replace('{year}', prevYear.toString())
-      .replace('{month}', month);
-
+  let lastError: Error | null = null;
+  for (const url of candidateUrls) {
     try {
       await downloadWithProgress(url, outputPath, 'Purple Book', onProgress);
-      return; // Success!
+      return url;
     } catch (error) {
       lastError = error as Error;
-      continue;
     }
   }
 
   throw new Error(
-    `Failed to download Purple Book from ${currentYear} or ${prevYear}. Last error: ${lastError?.message}`
+    `Failed to download Purple Book CSV from FDA. Last error: ${lastError?.message || 'unknown'}`
   );
 }
 
 /**
- * Download both Orange and Purple Book files
+ * Download Orange Book (required) and Purple Book (best-effort) files
  */
 export async function downloadAll(
   dataDir: string,
   onProgress?: (progress: DownloadProgress) => void
-): Promise<{ orangeBookPath: string; purpleBookPath: string }> {
-  // Ensure data directory exists
+): Promise<{ orangeBookPath: string; purpleBookPath: string | null }> {
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }
 
   const orangeBookPath = path.join(dataDir, 'orange-book.zip');
-  const purpleBookPath = path.join(dataDir, 'purple-book.xlsx');
+  const purpleBookPath = path.join(dataDir, 'purple-book.csv');
 
-  logger.info('📥 Downloading Orange/Purple Book data (first time only)...');
+  logger.info('Downloading Orange/Purple Book data...');
 
-  // Download Orange Book
   await downloadOrangeBook(orangeBookPath, onProgress);
 
-  // Download Purple Book
-  await downloadPurpleBook(purpleBookPath, onProgress);
+  let resolvedPurplePath: string | null = null;
+  try {
+    await downloadPurpleBook(purpleBookPath, onProgress);
+    resolvedPurplePath = purpleBookPath;
+  } catch (error) {
+    logger.warn('Purple Book download failed; continuing with Orange Book only', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
 
-  return { orangeBookPath, purpleBookPath };
+  return { orangeBookPath, purpleBookPath: resolvedPurplePath };
 }
