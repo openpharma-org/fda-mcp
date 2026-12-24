@@ -123,13 +123,20 @@ export class FdaToolRegistry implements ToolRegistry {
     return paginationService.paginateArray(allTools, request);
   }
 
+  private unwrapZodObject(schema: any): any {
+    let current = schema;
+    while (current && typeof current.innerType === 'function') {
+      current = current.innerType();
+    }
+    return current;
+  }
+
   private extractSchemaDefinition(schema: any): Record<string, unknown> {
     try {
-      // Extract Zod schema definition for MCP compatibility
-      if (schema && 'shape' in schema) {
+      const unwrapped = this.unwrapZodObject(schema);
+      if (unwrapped && 'shape' in unwrapped) {
         const shape: Record<string, unknown> = {};
-        for (const [key, value] of Object.entries(schema.shape)) {
-          // Simplified schema extraction
+        for (const [key, value] of Object.entries(unwrapped.shape)) {
           shape[key] = {
             type: this.getZodType(value),
             description: this.getZodDescription(value)
@@ -138,7 +145,7 @@ export class FdaToolRegistry implements ToolRegistry {
         return {
           type: 'object',
           properties: shape,
-          required: this.getRequiredFields(schema)
+          required: this.getRequiredFields(unwrapped)
         };
       }
       return { type: 'object' };
@@ -161,7 +168,9 @@ export class FdaToolRegistry implements ToolRegistry {
       case 'ZodArray': return 'array';
       case 'ZodObject': return 'object';
       case 'ZodEnum': return 'string';
-      case 'ZodOptional': return this.getZodType(zodSchema._def?.innerType);
+      case 'ZodOptional':
+      case 'ZodDefault':
+        return this.getZodType(zodSchema._def?.innerType);
       default: return 'unknown';
     }
   }
@@ -176,11 +185,13 @@ export class FdaToolRegistry implements ToolRegistry {
 
   private getRequiredFields(schema: any): string[] {
     try {
-      if (schema && schema._def && schema._def.shape) {
+      const unwrapped = this.unwrapZodObject(schema);
+      const shape = unwrapped?.shape;
+      if (shape && typeof shape === 'object') {
         const required: string[] = [];
-        for (const [key, value] of Object.entries(schema._def.shape)) {
-          // Check if field is optional
-          if (!(value as any)._def?.typeName?.includes('Optional')) {
+        for (const [key, value] of Object.entries(shape)) {
+          const typeName = (value as any)?._def?.typeName || '';
+          if (!typeName.includes('Optional') && !typeName.includes('Default')) {
             required.push(key);
           }
         }

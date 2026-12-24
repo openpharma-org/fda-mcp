@@ -75,6 +75,7 @@ export class CacheService {
     this.cleanupTimer = setInterval(() => {
       this.cleanup();
     }, this.cleanupInterval);
+    this.cleanupTimer.unref();
   }
 
   private cleanup(): void {
@@ -85,6 +86,7 @@ export class CacheService {
     for (const [key, entry] of this.cache.entries()) {
       if (now - entry.timestamp > entry.ttl) {
         this.cache.delete(key);
+        this.accessOrder.delete(key);
         expired++;
       }
     }

@@ -39,7 +39,7 @@ export type FdaSearchType =
 
 export interface FdaRequestParams {
   method: FdaMethod;
-  search_term: string;
+  search_term?: string;
   search_type?: FdaSearchType;
   limit?: number;
   count?: string;

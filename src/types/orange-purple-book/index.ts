@@ -61,6 +61,9 @@ export interface OrangeBookRawData {
 export interface PurpleBookBiologic {
   id?: number;
   blaNumber: string;
+  productNumber?: string;
+  productPresentation?: string;
+  licenseType?: string;
   properName: string;
   proprietaryName: string;
   dateOfLicensure: string;
@@ -147,8 +150,10 @@ export interface BiosimilarInterchangeabilityResult {
 
 export interface DatabaseMetadata {
   version: string;
+  schemaVersion?: string;
   orangeBookDate: string;
   purpleBookDate: string;
+  purpleBookStatus?: 'ok' | 'stale' | 'unavailable';
   createdAt: string;
   updatedAt: string;
 }

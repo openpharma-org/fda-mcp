@@ -46,6 +46,7 @@ export class RateLimiter {
     this.cleanupInterval = setInterval(() => {
       this.cleanup();
     }, 60000);
+    this.cleanupInterval.unref();
   }
 
   public static getInstance(options?: RateLimitOptions): RateLimiter {
