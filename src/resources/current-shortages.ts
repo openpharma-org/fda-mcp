@@ -23,7 +23,7 @@ export class CurrentShortagesResource extends BaseResource {
     try {
       // Fetch current drug shortages from FDA database - bypass search to get all entries
       const directUrl = 'https://api.fda.gov/drug/shortages.json?limit=100';
-      const response = await fetch(directUrl);
+      const response = await fetch(directUrl, { signal: AbortSignal.timeout(15000) });
       if (!response.ok) {
         throw new Error(`FDA API error: ${response.status} ${response.statusText}`);
       }

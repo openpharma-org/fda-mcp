@@ -350,34 +350,10 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
   }
 
   private buildCacheKey(params: FdaRequestParams): string {
-    // Create a deterministic cache key from parameters
-    const keyParts = [
-      params.method,
-      params.search_type || 'general',
-      params.search_term,
-      params.limit?.toString() || '10',
-      params.count || '',
-      params.pharm_class || '',
-      params.field_exists || ''
-    ];
-
-    // Add field-specific parameters
-    const fieldParams = [
-      params.fields_for_general,
-      params.fields_for_adverse_events,
-      params.fields_for_label,
-      params.fields_for_recalls,
-      params.fields_for_shortages,
-      params.fields_for_device_registration,
-      params.fields_for_device_pma,
-      params.fields_for_device_510k,
-      params.fields_for_device_udi,
-      params.fields_for_device_recalls,
-      params.fields_for_device_adverse_events,
-      params.fields_for_device_classification
-    ].filter(Boolean);
-
-    return `fda_tool:${keyParts.join(':')}:${fieldParams.join(':')}`;
+    const entries = Object.entries(params as unknown as Record<string, unknown>)
+      .filter(([, value]) => value !== undefined && value !== '')
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `fda_tool:${JSON.stringify(Object.fromEntries(entries))}`;
   }
 
   private validateSearchParams(params: FdaRequestParams): void {

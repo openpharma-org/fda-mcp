@@ -22,7 +22,7 @@ export class RecentSafetyAlertsResource extends BaseResource {
     try {
       // Fetch recent FDA enforcement actions (safety-related recalls)
       const enforcementUrl = 'https://api.fda.gov/drug/enforcement.json?search=classification:(Class+I+OR+Class+II)&sort=recall_initiation_date:desc&limit=50';
-      const enforcementResponse = await fetch(enforcementUrl);
+      const enforcementResponse = await fetch(enforcementUrl, { signal: AbortSignal.timeout(15000) });
       if (!enforcementResponse.ok) {
         throw new Error(`FDA Enforcement API error: ${enforcementResponse.status}`);
       }

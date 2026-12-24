@@ -42,7 +42,7 @@ export class TopDrugsByAdverseEventsResource extends BaseResource {
     const encodedDateRange = `receivedate:%5B${startDate}+TO+${endDate}%5D`;
     let fdaUrl = `https://api.fda.gov/drug/event.json?search=${encodedDateRange}&count=patient.drug.medicinalproduct.exact&limit=10`;
 
-    let response = await fetch(fdaUrl);
+    let response = await fetch(fdaUrl, { signal: AbortSignal.timeout(15000) });
 
     // If no data for last 30 days, try last 90 days as fallback
     if (!response.ok || response.status === 404) {
@@ -51,7 +51,7 @@ export class TopDrugsByAdverseEventsResource extends BaseResource {
       const fallbackStartDate = this.formatDate(ninetyDaysAgo);
       const fallbackDateRange = `receivedate:%5B${fallbackStartDate}+TO+${endDate}%5D`;
       fdaUrl = `https://api.fda.gov/drug/event.json?search=${fallbackDateRange}&count=patient.drug.medicinalproduct.exact&limit=10`;
-      response = await fetch(fdaUrl);
+      response = await fetch(fdaUrl, { signal: AbortSignal.timeout(15000) });
     }
 
     // If still no data, try last year as final fallback
@@ -61,7 +61,7 @@ export class TopDrugsByAdverseEventsResource extends BaseResource {
       const yearStartDate = this.formatDate(oneYearAgo);
       const yearDateRange = `receivedate:%5B${yearStartDate}+TO+${endDate}%5D`;
       fdaUrl = `https://api.fda.gov/drug/event.json?search=${yearDateRange}&count=patient.drug.medicinalproduct.exact&limit=10`;
-      response = await fetch(fdaUrl);
+      response = await fetch(fdaUrl, { signal: AbortSignal.timeout(15000) });
     }
 
     if (!response.ok) {
@@ -95,7 +95,7 @@ export class TopDrugsByAdverseEventsResource extends BaseResource {
         const encodedDateRange = `receivedate:%5B${startDate}+TO+${endDate}%5D`;
         const seriousUrl = `https://api.fda.gov/drug/event.json?search=patient.drug.medicinalproduct:"${encodedDrug}"+AND+serious:1+AND+${encodedDateRange}&count=patient.reaction.reactionmeddrapt.exact&limit=5`;
 
-        const response = await fetch(seriousUrl);
+        const response = await fetch(seriousUrl, { signal: AbortSignal.timeout(15000) });
         if (response.ok) {
           const data = await response.json();
           if (data.results && data.results.length > 0) {

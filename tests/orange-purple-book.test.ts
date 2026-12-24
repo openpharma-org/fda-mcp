@@ -15,6 +15,7 @@ import { buildDatabase, SCHEMA_VERSION } from '../src/services/orange-purple-boo
 import { parsePurpleBookCsvText } from '../src/services/orange-purple-book/purple-book-parser.js';
 import { extractPurpleBookCsvUrls } from '../src/services/orange-purple-book/downloader.js';
 import { McpFdaRequestParamsSchema } from '../src/types/mcp-schemas.js';
+import { FdaApiClient } from '../src/api/client.js';
 import type {
   OrangeBookProduct,
   OrangeBookPatent,
@@ -442,4 +443,29 @@ test('built MCP stdio server publishes full fda_info parameter schema and execut
   } finally {
     await client.close();
   }
+});
+
+test('FdaApiClient combines search clauses with AND, honors skip, and deduplicates with full params', () => {
+  const client = new FdaApiClient({ retryAttempts: 0 });
+  const qp = (client as any).buildQueryParams({
+    method: 'lookup_drug',
+    search_term: 'doxorubicin',
+    search_type: 'label',
+    pharm_class: 'Anthracycline',
+    field_exists: 'boxed_warning',
+    limit: 5,
+    skip: 10,
+  }) as URLSearchParams;
+
+  assert.equal(qp.getAll('search').length, 1, 'Must emit a single search parameter');
+  const search = qp.get('search') || '';
+  assert.ok(search.includes(' AND openfda.pharm_class_epc:"Anthracycline"'));
+  assert.ok(search.includes(' AND _exists_:boxed_warning'));
+  assert.ok(!search.includes('+AND+'), 'Must not embed literal +AND+ before URL encoding');
+  assert.equal(qp.get('skip'), '10');
+  assert.equal(qp.get('limit'), '5');
+
+  const k1 = (client as any).generateRequestKey({ method: 'lookup_drug', search_term: 'doxorubicin', skip: 0 });
+  const k2 = (client as any).generateRequestKey({ method: 'lookup_drug', search_term: 'doxorubicin', skip: 10 });
+  assert.notEqual(k1, k2, 'Deduplication keys must distinguish skip/filter params');
 });

@@ -12,6 +12,8 @@ import { toolRegistry, registerDefaultTools } from '../tools/index.js';
 import { promptRegistry, registerDefaultPrompts } from '../prompts/index.js';
 import { resourceRegistry, registerDefaultResources } from '../resources/index.js';
 import { cacheService } from '../utils/cache.js';
+import { toolRateLimiter } from '../utils/rate-limiter.js';
+import { getOrangePurpleBookService } from '../services/orange-purple-book/index.js';
 import { validateAndProcessEnvironment } from '../config/environment.js';
 import { McpLogLevel } from '../types/index.js';
 // Removed completion service imports as SDK handles completion automatically
@@ -348,8 +350,10 @@ export class FdaMcpServer {
       toolRegistry.dispose();
       promptRegistry.dispose();
 
-      // Dispose of cache service
+      // Dispose of cache, rate limiter, and SQLite database
       cacheService.dispose();
+      toolRateLimiter.dispose();
+      getOrangePurpleBookService().close();
 
       logger.info('Server shutdown completed', {}, {
         component: 'FDA_MCP_SERVER'

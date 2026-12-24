@@ -240,35 +240,37 @@ export class FdaApiClient {
 
   private buildQueryParams(params: FdaRequestParams): URLSearchParams {
     const queryParams = new URLSearchParams();
+    const searchClauses: string[] = [];
 
-    // Build search query
     const searchQuery = this.buildSearchQuery(params);
-    queryParams.append('search', searchQuery);
-
-    // Add limit
-    if (params.limit) {
-      queryParams.append('limit', params.limit.toString());
-    }
-
-    // Add count parameter for aggregation
-    if (params.count) {
-      queryParams.append('count', params.count);
+    if (searchQuery) {
+      searchClauses.push(searchQuery);
     }
 
     // Add pharmacological class filter for drugs
     if (params.pharm_class && params.method === 'lookup_drug') {
-      const pharmQuery = `openfda.pharm_class_epc:"${params.pharm_class}"`;
-      const existingSearch = queryParams.get('search');
-      if (existingSearch) {
-        queryParams.set('search', `${existingSearch}+AND+${pharmQuery}`);
-      } else {
-        queryParams.set('search', pharmQuery);
-      }
+      searchClauses.push(`openfda.pharm_class_epc:"${params.pharm_class}"`);
     }
 
-    // Add field existence filter
+    // Add field existence filter (combined into the single `search` parameter)
     if (params.field_exists) {
-      queryParams.append('search', `_exists_:${params.field_exists}`);
+      searchClauses.push(`_exists_:${params.field_exists}`);
+    }
+
+    if (searchClauses.length > 0) {
+      queryParams.set('search', searchClauses.join(' AND '));
+    }
+
+    if (params.limit) {
+      queryParams.set('limit', params.limit.toString());
+    }
+
+    if (typeof (params as any).skip === 'number' && (params as any).skip > 0) {
+      queryParams.set('skip', String((params as any).skip));
+    }
+
+    if (params.count) {
+      queryParams.set('count', params.count);
     }
 
     return queryParams;
@@ -298,10 +300,14 @@ export class FdaApiClient {
         'Content-Type': 'application/json'
       };
 
-      // Add API key if available
-      const apiKey = config.getConfig().fdaApiBaseUrl.includes('api.fda.gov') ? undefined : process.env.FDA_API_KEY;
+      // Add API key if available (openFDA accepts HTTP Basic with the API key as username)
+      const apiKey = process.env.FDA_API_KEY?.trim();
       if (apiKey) {
-        headers['Authorization'] = `Bearer ${apiKey}`;
+        if (config.getConfig().fdaApiBaseUrl.includes('api.fda.gov')) {
+          headers['Authorization'] = `Basic ${Buffer.from(`${apiKey}:`).toString('base64')}`;
+        } else {
+          headers['Authorization'] = `Bearer ${apiKey}`;
+        }
       }
 
       logger.apiCall(url, {}, requestId);
@@ -420,29 +426,10 @@ export class FdaApiClient {
    * Generate a unique key for request deduplication
    */
   private generateRequestKey(params: FdaRequestParams): string {
-    // Create a consistent key based on request parameters
-    const keyParams = {
-      method: params.method,
-      search_term: params.search_term,
-      search_type: params.search_type || 'general',
-      limit: params.limit || 10,
-      count: params.count,
-      field_exists: params.field_exists,
-      pharm_class: params.pharm_class
-    };
-
-    // Sort keys for consistent hashing
-    const sortedParams = Object.keys(keyParams)
-      .sort()
-      .reduce((result: Record<string, any>, key) => {
-        const value = (keyParams as any)[key];
-        if (value !== undefined) {
-          result[key] = value;
-        }
-        return result;
-      }, {});
-
-    return JSON.stringify(sortedParams);
+    const entries = Object.entries(params as unknown as Record<string, unknown>)
+      .filter(([, value]) => value !== undefined && value !== '')
+      .sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify(Object.fromEntries(entries));
   }
 
   /**
@@ -508,11 +495,12 @@ export class FdaApiClient {
       return this.transformResponse(data, params, requestId);
     }, requestId, 'search');
 
-    // Store the promise for deduplication
+    // Store the promise for deduplication and clean up without creating a detached rejecting chain
     this.ongoingRequests.set(requestKey, requestPromise);
 
-    // Clean up after request completes (success or failure)
-    requestPromise.finally(() => {
+    try {
+      return await requestPromise;
+    } finally {
       this.ongoingRequests.delete(requestKey);
 
       logger.debug('Request completed, cleaned up from deduplication cache', {
@@ -522,9 +510,7 @@ export class FdaApiClient {
         component: 'FDA_API_CLIENT',
         requestId
       });
-    });
-
-    return requestPromise;
+    }
   }
 
   private transformResponse(data: { results?: unknown[]; meta?: Record<string, unknown>; [key: string]: unknown }, params: FdaRequestParams, requestId: string): FdaResponse {

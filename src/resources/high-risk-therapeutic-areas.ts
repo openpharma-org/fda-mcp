@@ -275,25 +275,25 @@ export class HighRiskTherapeuticAreasResource extends BaseResource {
   }
 
   private async getCurrentShortageDistribution(): Promise<any> {
-    const response = await fetch('https://api.fda.gov/drug/shortages.json?search=status:Current&count=therapeutic_category&limit=20');
+    const response = await fetch('https://api.fda.gov/drug/shortages.json?search=status:Current&count=therapeutic_category&limit=20', { signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error(`Shortage API error: ${response.status}`);
     return response.json();
   }
 
   private async getDiscontinuationRisk(): Promise<any> {
-    const response = await fetch('https://api.fda.gov/drug/shortages.json?search=status:%22To%20Be%20Discontinued%22&count=therapeutic_category&limit=15');
+    const response = await fetch('https://api.fda.gov/drug/shortages.json?search=status:%22To%20Be%20Discontinued%22&count=therapeutic_category&limit=15', { signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error(`Discontinuation API error: ${response.status}`);
     return response.json();
   }
 
   private async getSafetySignalIntensity(): Promise<any> {
-    const response = await fetch('https://api.fda.gov/drug/event.json?search=serious:1&count=patient.drug.openfda.pharm_class_epc.exact&limit=15');
+    const response = await fetch('https://api.fda.gov/drug/event.json?search=serious:1&count=patient.drug.openfda.pharm_class_epc.exact&limit=15', { signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error(`Safety API error: ${response.status}`);
     return response.json();
   }
 
   private async getMarketConcentration(): Promise<any> {
-    const response = await fetch('https://api.fda.gov/drug/drugsfda.json?search=products.marketing_status:Prescription&count=sponsor_name&limit=15');
+    const response = await fetch('https://api.fda.gov/drug/drugsfda.json?search=products.marketing_status:Prescription&count=sponsor_name&limit=15', { signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error(`Market API error: ${response.status}`);
     return response.json();
   }
