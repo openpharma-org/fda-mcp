@@ -322,9 +322,9 @@ export class SummariseAdverseEventsTool extends BaseTool<SummariseAdverseEventsP
             receivedate: params.receivedate ?? 'all_available'
           },
           caveats: [
-            'FAERS is a spontaneous voluntary reporting database; counts reflect reporting volume, not true clinical incidence or risk.',
+            'FAERS is a spontaneous reporting database combining mandatory manufacturer reports with voluntary reports from healthcare professionals and consumers; counts reflect reporting volume, not true clinical incidence or risk.',
             'Cohorts include all FAERS reports mentioning the drug in any role (suspect, concomitant, or interacting) because OpenFDA flattens patient.drug arrays and cannot restrict drugcharacterization to the same drug element.',
-            'ROR and PRR measure disproportionality within FAERS and do not establish causality; stimulated reporting, notoriety bias, and duplicate reports can affect values.'
+            'ROR and PRR measure disproportionality within FAERS against the FAERS background population and do not establish causality; stimulated reporting, notoriety bias, and duplicate reports can affect values.'
           ],
           provenance: {
             endpoint: '/drug/event.json',
