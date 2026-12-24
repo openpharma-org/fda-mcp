@@ -8,11 +8,11 @@
   },
   "scripts": {
     "build": "tsc",
-    "build:legacy": "esbuild src/index.js --bundle --platform=node --target=node18 --format=esm --outfile=dist/index.js --external:@modelcontextprotocol/sdk --external:axios",
     "clean": "rm -rf build dist",
     "dev": "tsx src/index.ts",
     "dev:watch": "tsx watch src/index.ts",
     "start": "npm run build && node build/index.js",
+    "test": "tsx --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src/**/*.ts"
   },
@@ -42,20 +42,18 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.18.1",
-    "adm-zip": "^0.5.16",
+    "adm-zip": "^0.6.1",
     "axios": "^1.7.9",
-    "better-sqlite3": "^12.0.0",
-    "xlsx": "^0.18.5"
+    "zod": "^3.25.76"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": "^22.13.0 || >=24.0.0"
   },
   "publishConfig": {
     "access": "public"
   },
   "devDependencies": {
     "@types/adm-zip": "^0.5.5",
-    "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.18.5",
     "@typescript-eslint/eslint-plugin": "^8.0.0",
     "@typescript-eslint/parser": "^8.0.0",

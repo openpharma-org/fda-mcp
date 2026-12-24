@@ -306,7 +306,10 @@ export const FdaSearchTermSchema = z.string()
   .min(1, 'Search term cannot be empty')
   .max(500, 'Search term cannot exceed 500 characters')
   .refine(
-    (term) => !/[<>\"'&]/.test(term),
+    (term) => !/[<>]/.test(term) && !Array.from(term).some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 32 || code === 127;
+    }),
     'Search term contains invalid characters'
   );
 
@@ -345,13 +348,13 @@ export const McpFdaRequestParamsSchema = z.object({
     })
   }),
 
-  search_term: FdaSearchTermSchema,
+  search_term: FdaSearchTermSchema.optional(),
 
   search_type: z.enum([
-    'general', 'label', 'adverse_events', 'recalls', 'shortages',
+    'general', 'label', 'adverse_events', 'recalls', 'shortages', 'substance',
     'device_registration', 'device_pma', 'device_510k', 'device_udi',
     'device_recalls', 'device_adverse_events', 'device_classification'
-  ]).default('general'),
+  ]).optional(),
 
   limit: FdaLimitSchema.default(10),
 
@@ -418,6 +421,7 @@ export const McpFdaRequestParamsSchema = z.object({
   fields_for_label: z.string().max(1000).optional(),
   fields_for_recalls: z.string().max(1000).optional(),
   fields_for_shortages: z.string().max(1000).optional(),
+  fields_for_substance: z.string().max(1000).optional(),
   fields_for_device_registration: z.string().max(1000).optional(),
   fields_for_device_pma: z.string().max(1000).optional(),
   fields_for_device_510k: z.string().max(1000).optional(),
@@ -433,6 +437,50 @@ export const McpFdaRequestParamsSchema = z.object({
   include_generics: z.boolean().optional(), // Include generic products
   years_ahead: z.number().int().min(1).max(20).optional(), // For patent cliff analysis
   reference_product: z.string().optional() // For biosimilar interchangeability
+}).superRefine((data, ctx) => {
+  const has = (v?: string) => typeof v === 'string' && v.trim().length > 0;
+  switch (data.method) {
+    case 'lookup_drug':
+    case 'lookup_device':
+      if (!has(data.search_term)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['search_term'],
+          message: `search_term is required for ${data.method}`
+        });
+      }
+      break;
+    case 'get_patent_exclusivity':
+      if (!has(data.nda_number) && !has(data.search_term)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['nda_number'],
+          message: 'nda_number (or search_term) is required for get_patent_exclusivity'
+        });
+      }
+      break;
+    case 'get_biosimilar_interchangeability':
+      if (!has(data.reference_product) && !has(data.drug_name) && !has(data.search_term)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['reference_product'],
+          message: 'reference_product, drug_name, or search_term is required for get_biosimilar_interchangeability'
+        });
+      }
+      break;
+    case 'search_orange_book':
+    case 'get_therapeutic_equivalents':
+    case 'analyze_patent_cliff':
+    case 'search_purple_book':
+      if (!has(data.drug_name) && !has(data.search_term)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['drug_name'],
+          message: `drug_name or search_term is required for ${data.method}`
+        });
+      }
+      break;
+  }
 });
 
 // ============================================================================

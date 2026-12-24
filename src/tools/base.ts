@@ -61,7 +61,7 @@ export class ToolCancellationToken implements CancellationToken {
     this._callbacks.forEach(callback => {
       try {
         callback(reason);
-      } catch (_error) {
+      } catch {
         // Ignore callback errors to prevent cascading failures
       }
     });
@@ -107,8 +107,12 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
    * Register this tool with the MCP server
    */
   register(server: McpServer): void {
-    // Extract the shape from the Zod schema
-    const schemaShape = 'shape' in this.schema ? this.schema.shape : {};
+    // Unwrap ZodEffects (e.g. from .superRefine()) so MCP registration publishes the full parameter shape
+    let base: z.ZodTypeAny = this.schema;
+    while (base instanceof z.ZodEffects) {
+      base = base.innerType();
+    }
+    const schemaShape = base instanceof z.ZodObject ? base.shape : {};
 
     (server as any).tool(
       this.toolName,
@@ -280,7 +284,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
     if (callback) {
       try {
         callback(progress);
-      } catch (_error) {
+      } catch {
         // Ignore callback errors
       }
     }
@@ -343,7 +347,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
               timestamp: new Date().toISOString(),
               mcpSpecVersion: '2025-06-18'
             }
-          }, null, 2)
+          })
         }
       ]
     };
@@ -358,6 +362,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
     requestId?: string
   ): ServerResult {
     return {
+      isError: true,
       content: [
         {
           type: 'text',
@@ -366,7 +371,7 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
             error,
             code,
             requestId
-          }, null, 2)
+          })
         }
       ]
     };
