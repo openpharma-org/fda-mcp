@@ -5,7 +5,7 @@
 
 import { BaseResource, ResourceContent } from './base.js';
 import { logger } from '../logging/index.js';
-import { FdaApiClient } from '../api/client.js';
+import { FdaApiClient, getSharedFdaClient } from '../api/client.js';
 import { FdaRequestParams } from '../types/fda.js';
 
 interface RecallSummary {
@@ -45,14 +45,14 @@ function mapRecallRecord(record: Record<string, any>, fallbackClass: string): Re
 export class ActiveRecallsResource extends BaseResource {
   private fdaClient: FdaApiClient;
 
-  constructor() {
+  constructor(fdaClient?: FdaApiClient) {
     super(
       'fda://recalls/active',
       'Active FDA Recalls',
       'Ongoing FDA drug recalls from OpenFDA Drug Enforcement database by classification',
       'application/json'
     );
-    this.fdaClient = new FdaApiClient();
+    this.fdaClient = fdaClient ?? getSharedFdaClient();
   }
 
   async getContent(): Promise<ResourceContent> {

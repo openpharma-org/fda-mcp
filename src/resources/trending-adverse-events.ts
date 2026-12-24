@@ -5,6 +5,7 @@
 
 import { BaseResource, ResourceContent } from './base.js';
 import { logger } from '../logging/index.js';
+import { FdaApiClient, getSharedFdaClient } from '../api/client.js';
 
 interface WindowedTopDrugs {
   data: any;
@@ -15,13 +16,16 @@ interface WindowedTopDrugs {
 }
 
 export class TopDrugsByAdverseEventsResource extends BaseResource {
-  constructor() {
+  private fdaClient: FdaApiClient;
+
+  constructor(fdaClient?: FdaApiClient) {
     super(
       'fda://safety/top-drugs-aes',
       'Top Drugs by Adverse Events',
       'Top 10 drugs with the most adverse event drug mentions in FAERS over the most recent available window',
       'application/json'
     );
+    this.fdaClient = fdaClient ?? getSharedFdaClient();
   }
 
   private formatDate(date: Date): string {
@@ -45,29 +49,30 @@ export class TopDrugsByAdverseEventsResource extends BaseResource {
     };
   }
 
-  private async fetchTopDrugsByAdverseEvents(): Promise<WindowedTopDrugs> {
+  private async fetchTopDrugsByAdverseEvents(requestId: string): Promise<WindowedTopDrugs> {
     const windows = [30, 90, 365];
 
     for (let i = 0; i < windows.length; i++) {
       const windowDays = windows[i];
       const { startDate, endDate } = this.calculateDateRange(windowDays);
-      const encodedDateRange = `receivedate:%5B${startDate}+TO+${endDate}%5D`;
-      const fdaUrl = `https://api.fda.gov/drug/event.json?search=${encodedDateRange}&count=patient.drug.medicinalproduct.exact&limit=10`;
+      const queryParams = new URLSearchParams([
+        ['search', `receivedate:[${startDate} TO ${endDate}]`],
+        ['count', 'patient.drug.medicinalproduct.exact'],
+        ['limit', '10']
+      ]);
 
-      const response = await fetch(fdaUrl, { signal: AbortSignal.timeout(15000) });
+      const data = await this.fdaClient.rawQuery('/drug/event.json', queryParams, `${requestId}-w${windowDays}`, {
+        timeout: 15000
+      });
 
-      if (response.status === 404 && i < windows.length - 1) {
-        // Only widen window on 404 (no records in shorter window), never on 429/5xx
+      if (data._notFound && i < windows.length - 1) {
+        // Only widen window on HTTP 404 NOT_FOUND, never on 429/5xx or HTTP 200 error payloads
         continue;
       }
 
-      if (!response.ok) {
-        throw new Error(`FDA API error: ${response.status} - ${response.statusText}`);
-      }
-
-      const data = await response.json();
       if (data.error) {
-        throw new Error(`FDA API error: ${data.error.message || data.error.code || 'Unknown error'}`);
+        const errObj = data.error as { message?: string; code?: string };
+        throw new Error(`FDA API error: ${errObj.message || errObj.code || 'Unknown error'}`);
       }
       if (!data.results || data.results.length === 0) {
         throw new Error('No adverse events data found in the specified time period');
@@ -88,21 +93,23 @@ export class TopDrugsByAdverseEventsResource extends BaseResource {
   private async fetchSeriousEventsBreakdown(
     topDrugs: string[],
     startDate: string,
-    endDate: string
+    endDate: string,
+    requestId: string
   ): Promise<Array<{ drug: string; topReactions: any[] }>> {
-    const encodedDateRange = `receivedate:%5B${startDate}+TO+${endDate}%5D`;
     const candidates = topDrugs.slice(0, 5);
 
     const results = await Promise.allSettled(
-      candidates.map(async (drug) => {
-        const encodedDrug = encodeURIComponent(drug);
-        const seriousUrl = `https://api.fda.gov/drug/event.json?search=patient.drug.medicinalproduct:"${encodedDrug}"+AND+serious:1+AND+${encodedDateRange}&count=patient.reaction.reactionmeddrapt.exact&limit=5`;
+      candidates.map(async (drug, idx) => {
+        const escapedDrug = drug.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+        const queryParams = new URLSearchParams([
+          ['search', `patient.drug.medicinalproduct:"${escapedDrug}" AND serious:1 AND receivedate:[${startDate} TO ${endDate}]`],
+          ['count', 'patient.reaction.reactionmeddrapt.exact'],
+          ['limit', '5']
+        ]);
 
-        const response = await fetch(seriousUrl, { signal: AbortSignal.timeout(15000) });
-        if (!response.ok) {
-          return null;
-        }
-        const data = await response.json();
+        const data = await this.fdaClient.rawQuery('/drug/event.json', queryParams, `${requestId}-serious-${idx}`, {
+          timeout: 15000
+        });
         if (data.results && data.results.length > 0) {
           return {
             drug,
@@ -140,11 +147,11 @@ export class TopDrugsByAdverseEventsResource extends BaseResource {
       });
 
       const { data: topDrugsData, windowDays, startDate, endDate, fellBackFrom30Days } =
-        await this.fetchTopDrugsByAdverseEvents();
+        await this.fetchTopDrugsByAdverseEvents(requestId);
       const topDrugs = topDrugsData?.results || [];
       const drugNames = topDrugs.map((result: any) => result.term);
 
-      const seriousEventsData = await this.fetchSeriousEventsBreakdown(drugNames, startDate, endDate);
+      const seriousEventsData = await this.fetchSeriousEventsBreakdown(drugNames, startDate, endDate, requestId);
 
       const totalDrugMentionsTop10 = topDrugs.reduce((sum: number, drug: any) => sum + drug.count, 0);
       const analysisWindow = `${this.formatIsoDate(startDate)} to ${this.formatIsoDate(endDate)}`;

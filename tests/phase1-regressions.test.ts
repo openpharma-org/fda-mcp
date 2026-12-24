@@ -984,8 +984,11 @@ test('TopDrugsByAdverseEventsResource falls back only on 404, propagates window 
     assert.equal(parsed.seriousEventsAnalysis.length, 1);
     // Serious-event request must carry the 90-day range, not the 30-day range
     const range90 = (resource as any).calculateDateRange(90);
-    const seriousUrl = requestedUrls.find((u) => u.includes('serious:1')) || '';
-    assert.ok(seriousUrl.includes(`${range90.startDate}+TO+${range90.endDate}`));
+    const seriousUrl = requestedUrls.map((u) => decodeURIComponent(u)).find((u) => u.includes('serious:1')) || '';
+    assert.ok(
+      seriousUrl.includes(`${range90.startDate} TO ${range90.endDate}`) ||
+      seriousUrl.includes(`${range90.startDate}+TO+${range90.endDate}`)
+    );
 
     // 3. HTTP 200 with error payload must NOT silently widen window
     let callsOn200Error = 0;

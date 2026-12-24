@@ -5,7 +5,7 @@
 
 import { BaseResource, ResourceContent } from './base.js';
 import { logger } from '../logging/index.js';
-import { FdaApiClient } from '../api/client.js';
+import { FdaApiClient, getSharedFdaClient } from '../api/client.js';
 import { FdaRequestParams } from '../types/fda.js';
 
 function formatOpenFdaDate(raw?: string): string | null {
@@ -20,14 +20,14 @@ function formatOpenFdaDate(raw?: string): string | null {
 export class CurrentSafetyAlertsResource extends BaseResource {
   private fdaClient: FdaApiClient;
 
-  constructor() {
+  constructor(fdaClient?: FdaApiClient) {
     super(
       'fda://safety/alerts/current',
       'Current FDA Safety Alerts',
       'Sample of FDA boxed-warning drug labels and ongoing Class I drug recalls from OpenFDA',
       'application/json'
     );
-    this.fdaClient = new FdaApiClient();
+    this.fdaClient = fdaClient ?? getSharedFdaClient();
   }
 
   async getContent(): Promise<ResourceContent> {

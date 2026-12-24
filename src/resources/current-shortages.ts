@@ -5,29 +5,36 @@
 
 import { BaseResource, ResourceContent } from './base.js';
 import { logger } from '../logging/index.js';
+import { FdaApiClient, getSharedFdaClient } from '../api/client.js';
 
 export class CurrentShortagesResource extends BaseResource {
-  constructor() {
+  private fdaClient: FdaApiClient;
+
+  constructor(fdaClient?: FdaApiClient) {
     super(
       'fda://shortages/current',
       'Current Drug Shortages',
       'Current active drug shortages from FDA Drug Shortage Database with accurate total and sample disclosures',
       'application/json'
     );
+    this.fdaClient = fdaClient ?? getSharedFdaClient();
   }
 
   async getContent(): Promise<ResourceContent> {
     const requestId = `shortages-current-${Date.now()}`;
 
     try {
-      const directUrl = 'https://api.fda.gov/drug/shortages.json?search=status:"Current"&limit=100';
-      const response = await fetch(directUrl, { signal: AbortSignal.timeout(15000) });
-      if (!response.ok) {
-        throw new Error(`FDA API error: ${response.status} ${response.statusText}`);
-      }
-      const shortageResponse = await response.json();
-      const shortageData = shortageResponse?.results || [];
-      const totalMatching = shortageResponse?.meta?.results?.total ?? shortageData.length;
+      const shortageResponse = await this.fdaClient.rawQuery(
+        '/drug/shortages.json',
+        new URLSearchParams([
+          ['search', 'status:"Current"'],
+          ['limit', '100']
+        ]),
+        requestId,
+        { timeout: 15000 }
+      );
+      const shortageData = (shortageResponse?.results || []) as Array<Record<string, any>>;
+      const totalMatching = (shortageResponse?.meta?.results as { total?: number } | undefined)?.total ?? shortageData.length;
 
       const therapeuticAreas = this.analyzeTherapeuticAreas(shortageData);
       const shortagesByStatus = this.categorizeShortagesByStatus(shortageData);

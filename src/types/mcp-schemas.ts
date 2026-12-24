@@ -430,6 +430,12 @@ export const McpFdaRequestParamsSchema = z.object({
   fields_for_device_adverse_events: z.string().max(1000).optional(),
   fields_for_device_classification: z.string().max(1000).optional(),
 
+  // Response shaping and size control
+  detail: z.enum(['summary', 'standard', 'full']).optional(),
+  sections: z.array(z.string().min(1).max(100)).max(30).optional(),
+  fields: z.array(z.string().min(1).max(150)).max(50).optional(),
+  max_bytes: z.number().int().min(1024).max(2000000).optional(),
+
   // Orange Book / Purple Book parameters
   drug_name: z.string().optional(), // For Orange/Purple Book searches
   nda_number: z.string().optional(), // For patent/exclusivity lookups

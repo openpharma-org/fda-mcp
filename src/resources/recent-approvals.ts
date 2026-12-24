@@ -5,20 +5,20 @@
 
 import { BaseResource, ResourceContent } from './base.js';
 import { logger } from '../logging/index.js';
-import { FdaApiClient } from '../api/client.js';
+import { FdaApiClient, getSharedFdaClient } from '../api/client.js';
 import { FdaRequestParams } from '../types/fda.js';
 
 export class RecentApprovalsResource extends BaseResource {
   private fdaClient: FdaApiClient;
 
-  constructor() {
+  constructor(fdaClient?: FdaApiClient) {
     super(
       'fda://approvals/recent',
       'Recent FDA Drug Approvals',
       'Latest drug and biologic approvals with market intelligence and competitive analysis',
       'application/json'
     );
-    this.fdaClient = new FdaApiClient();
+    this.fdaClient = fdaClient ?? getSharedFdaClient();
   }
 
   async getContent(): Promise<ResourceContent> {

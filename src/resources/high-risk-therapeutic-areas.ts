@@ -5,16 +5,19 @@
 
 import { BaseResource, ResourceContent } from './base.js';
 import { logger } from '../logging/index.js';
+import { FdaApiClient, getSharedFdaClient } from '../api/client.js';
 
 export class HighRiskTherapeuticAreasResource extends BaseResource {
+  private fdaClient: FdaApiClient;
 
-  constructor() {
+  constructor(fdaClient?: FdaApiClient) {
     super(
       'fda://intelligence/high-risk-therapeutic-areas',
       'High-Risk Therapeutic Areas Intelligence',
       'Executive intelligence report identifying therapeutic areas with highest supply chain risks through multi-factor analysis of current shortages, discontinuation patterns, and safety signals',
       'application/json'
     );
+    this.fdaClient = fdaClient ?? getSharedFdaClient();
   }
 
   async getContent(): Promise<ResourceContent> {
@@ -243,27 +246,55 @@ export class HighRiskTherapeuticAreasResource extends BaseResource {
   }
 
   private async getCurrentShortageDistribution(): Promise<any> {
-    const response = await fetch('https://api.fda.gov/drug/shortages.json?search=status:Current&count=therapeutic_category&limit=20', { signal: AbortSignal.timeout(15000) });
-    if (!response.ok) throw new Error(`Shortage API error: ${response.status}`);
-    return response.json();
+    return this.fdaClient.rawQuery(
+      '/drug/shortages.json',
+      new URLSearchParams([
+        ['search', 'status:Current'],
+        ['count', 'therapeutic_category'],
+        ['limit', '20']
+      ]),
+      `high-risk-shortages-${Date.now()}`,
+      { timeout: 15000 }
+    );
   }
 
   private async getDiscontinuationRisk(): Promise<any> {
-    const response = await fetch('https://api.fda.gov/drug/shortages.json?search=status:%22To%20Be%20Discontinued%22&count=therapeutic_category&limit=15', { signal: AbortSignal.timeout(15000) });
-    if (!response.ok) throw new Error(`Discontinuation API error: ${response.status}`);
-    return response.json();
+    return this.fdaClient.rawQuery(
+      '/drug/shortages.json',
+      new URLSearchParams([
+        ['search', 'status:"To Be Discontinued"'],
+        ['count', 'therapeutic_category'],
+        ['limit', '15']
+      ]),
+      `high-risk-disc-${Date.now()}`,
+      { timeout: 15000 }
+    );
   }
 
   private async getSafetySignalIntensity(): Promise<any> {
-    const response = await fetch('https://api.fda.gov/drug/event.json?search=serious:1&count=patient.drug.openfda.pharm_class_epc.exact&limit=15', { signal: AbortSignal.timeout(15000) });
-    if (!response.ok) throw new Error(`Safety API error: ${response.status}`);
-    return response.json();
+    return this.fdaClient.rawQuery(
+      '/drug/event.json',
+      new URLSearchParams([
+        ['search', 'serious:1'],
+        ['count', 'patient.drug.openfda.pharm_class_epc.exact'],
+        ['limit', '15']
+      ]),
+      `high-risk-safety-${Date.now()}`,
+      { timeout: 15000 }
+    );
   }
 
   private async getMarketConcentration(): Promise<any> {
-    const response = await fetch('https://api.fda.gov/drug/drugsfda.json?search=products.marketing_status:Prescription&count=sponsor_name&limit=15', { signal: AbortSignal.timeout(15000) });
-    if (!response.ok) throw new Error(`Market API error: ${response.status}`);
-    return response.json();
+    return this.fdaClient.rawQuery(
+      '/drug/drugsfda.json',
+      new URLSearchParams([
+        ['search', 'products.marketing_status:Prescription'],
+        ['count', 'sponsor_name'],
+        ['limit', '15']
+      ]),
+      `high-risk-market-${Date.now()}`,
+      { timeout: 15000 }
+    );
   }
 
   private calculateRiskLevel(count: number, allResults: any[], _riskType: 'shortage' | 'discontinuation' | 'safety'): string {

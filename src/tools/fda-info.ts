@@ -6,24 +6,36 @@ import { BaseTool, CancellationToken } from './base.js';
 import { FdaRequestParams } from '../types/fda.js';
 import { McpFdaRequestParamsSchema } from '../types/mcp-schemas.js';
 import { ToolExecutionResult } from '../types/index.js';
-import { FdaApiClient, getProvidedFaersFilters } from '../api/client.js';
+import { FdaApiClient, getProvidedFaersFilters, getSharedFdaClient } from '../api/client.js';
 import { cacheService } from '../utils/cache.js';
 import { toolRateLimiter } from '../utils/rate-limiter.js';
 import { logger } from '../logging/index.js';
 import { errorHandler } from '../errors/index.js';
 import { getOrangePurpleBookService } from '../services/orange-purple-book/index.js';
+import { shapeAndCapResults } from '../utils/response-shaper.js';
+
+const ENDPOINT_CACHE_TTL_MS: Record<string, number> = {
+  general: 10 * 60 * 1000,
+  label: 10 * 60 * 1000,
+  substance: 10 * 60 * 1000,
+  adverse_events: 5 * 60 * 1000,
+  recalls: 2 * 60 * 1000,
+  shortages: 2 * 60 * 1000
+};
+
+const DISPLAY_PARAM_KEYS = new Set(['detail', 'sections', 'fields', 'max_bytes']);
 
 export class FdaInfoTool extends BaseTool<FdaRequestParams> {
   private apiClient: FdaApiClient;
 
-  constructor() {
+  constructor(apiClient?: FdaApiClient) {
     super(
       'fda_info',
       'Unified tool for FDA drug and medical device information lookup. Access drug labels, adverse events, regulatory information, recalls, shortages, device registration data, Orange Book (patents/exclusivity), and Purple Book (biosimilars) from the FDA.',
       McpFdaRequestParamsSchema
     );
 
-    this.apiClient = new FdaApiClient();
+    this.apiClient = apiClient ?? getSharedFdaClient();
   }
 
   /**
@@ -235,8 +247,8 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
       });
 
       const cacheKey = this.buildCacheKey(normalizedParams);
-      const cachedResult = cacheService.get(cacheKey, requestId);
-      if (cachedResult) {
+      const cachedRawResponse = cacheService.get<Record<string, unknown>>(cacheKey, requestId);
+      if (cachedRawResponse) {
         this.reportProgress(requestId, {
           requestId,
           stage: 'cache_hit',
@@ -245,9 +257,11 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
           timestamp: new Date().toISOString()
         });
 
+        const shapedFromCache = this.processApiResponse(cachedRawResponse, normalizedParams);
+
         return {
           success: true,
-          data: cachedResult as any,
+          data: shapedFromCache as any,
           metadata: {
             executionTime: Date.now() - startTime,
             requestId,
@@ -282,7 +296,7 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
         throw new Error(`Operation cancelled before API call: ${cancellationToken.reason || 'No reason provided'}`);
       }
 
-      // Execute FDA API search
+      // Execute FDA API search with cancellation signal propagation
       this.reportProgress(requestId, {
         requestId,
         stage: 'api_call',
@@ -291,34 +305,29 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
         timestamp: new Date().toISOString()
       });
 
-      const apiResponse = await this.apiClient.search(normalizedParams, requestId);
+      const apiResponse = await this.apiClient.search(normalizedParams, requestId, {
+        signal: cancellationToken?.signal
+      });
 
       // Check for cancellation after API call
       if (cancellationToken?.isCancelled) {
         throw new Error(`Operation cancelled after API call: ${cancellationToken.reason || 'No reason provided'}`);
       }
 
-      // Process and enhance the response
+      // Cache raw upstream API response so callers requesting different detail/sections/fields reuse it
+      const ttl = ENDPOINT_CACHE_TTL_MS[normalizedParams.search_type || 'general'] ?? 5 * 60 * 1000;
+      cacheService.set(cacheKey, apiResponse as unknown as Record<string, unknown>, ttl, requestId);
+
+      // Process and shape the response for this caller's detail/sections/fields/max_bytes
       this.reportProgress(requestId, {
         requestId,
         stage: 'processing',
-        progress: 80,
+        progress: 85,
         message: 'Processing API response',
         timestamp: new Date().toISOString()
       });
 
-      const processedData = this.processApiResponse(apiResponse as any, normalizedParams);
-
-      // Cache the result
-      this.reportProgress(requestId, {
-        requestId,
-        stage: 'caching',
-        progress: 90,
-        message: 'Caching processed results',
-        timestamp: new Date().toISOString()
-      });
-
-      cacheService.set(cacheKey, processedData, undefined, requestId);
+      const processedData = this.processApiResponse(apiResponse as unknown as Record<string, unknown>, normalizedParams);
 
       const executionTime = Date.now() - startTime;
 
@@ -357,8 +366,9 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
   }
 
   private buildCacheKey(params: FdaRequestParams): string {
+    // Exclude display-only shaping params so different detail/sections/fields views share one cached upstream response
     const entries = Object.entries(params as unknown as Record<string, unknown>)
-      .filter(([, value]) => value !== undefined && value !== '')
+      .filter(([key, value]) => !DISPLAY_PARAM_KEYS.has(key) && value !== undefined && value !== '')
       .sort(([a], [b]) => a.localeCompare(b));
     return `fda_tool:${JSON.stringify(Object.fromEntries(entries))}`;
   }
@@ -411,56 +421,227 @@ export class FdaInfoTool extends BaseTool<FdaRequestParams> {
     }
   }
 
+  private measureMcpEnvelopeBytes(data: Record<string, unknown>): number {
+    // Representative worst-case BaseTool.formatSuccessResponse wrapper overhead (full 36-char UUID + margin)
+    const wrapped = {
+      success: true,
+      data,
+      metadata: {
+        executionTime: 99999999,
+        requestId: '00000000-0000-0000-0000-000000000000',
+        cancelled: false,
+        tool: this.toolName,
+        timestamp: '2026-12-24T00:00:00.000Z',
+        mcpSpecVersion: '2025-06-18'
+      }
+    };
+    return Buffer.byteLength(JSON.stringify(wrapped), 'utf8') + 16;
+  }
+
   private processApiResponse(apiResponse: Record<string, unknown>, params: FdaRequestParams): Record<string, unknown> {
     const isCountQuery = Boolean(params.count);
-    const results = Array.isArray(apiResponse.results) ? apiResponse.results : [];
+    const searchType = params.search_type || (params.method === 'lookup_device' ? 'device_registration' : 'general');
+    const rawResults = Array.isArray(apiResponse.results) ? apiResponse.results : [];
     const meta = (apiResponse.metadata as { total?: number; skip?: number; limit?: number } | undefined) || {};
-    const total = typeof meta.total === 'number' ? meta.total : results.length;
+    const total = typeof meta.total === 'number' ? meta.total : rawResults.length;
     const skip = typeof meta.skip === 'number' ? meta.skip : (params.skip || 0);
 
-    const processed: Record<string, unknown> = {
-      ...apiResponse,
-      search_parameters: {
-        method: params.method,
-        search_term: params.search_term,
-        search_type: params.search_type || 'general',
-        limit: params.limit || 10,
-        ...(params.skip ? { skip: params.skip } : {}),
-        ...(params.count ? { count: params.count } : {})
-      },
-      summary: this.generateSummary(apiResponse, params)
+    const searchParameters = {
+      method: params.method,
+      search_term: params.search_term,
+      search_type: searchType,
+      limit: params.limit || 10,
+      detail: params.detail ?? 'standard',
+      ...(params.sections ? { sections: params.sections } : {}),
+      ...(params.fields ? { fields: params.fields } : {}),
+      ...(params.skip ? { skip: params.skip } : {}),
+      ...(params.count ? { count: params.count } : {})
     };
 
-    if (isCountQuery) {
-      processed.enhanced_metadata = {
-        result_type: 'count_aggregation',
-        bucket_count: results.length,
-        count_field: params.count
+    const buildProcessed = (
+      results: Record<string, unknown>[],
+      detail: string,
+      truncatedByByteCap: boolean,
+      oversizedFirstRecord: boolean,
+      returnedBeforeCap: number,
+      maxBytes: number,
+      nextSkip?: number
+    ): Record<string, unknown> => {
+      const processed: Record<string, unknown> = {
+        ...apiResponse,
+        results,
+        search_parameters: searchParameters,
+        summary: this.generateSummary(
+          { ...apiResponse, results },
+          params,
+          oversizedFirstRecord ? maxBytes : undefined
+        )
       };
-    } else {
-      processed.enhanced_metadata = {
-        result_count: results.length,
-        total_matching: total,
-        has_more_results: skip + results.length < total,
-        search_categories: this.categorizeResults(results as Record<string, unknown>[], params.method),
-        data_quality_score: this.calculateDataQuality(results as Record<string, unknown>[])
+
+      if (isCountQuery) {
+        processed.enhanced_metadata = {
+          result_type: 'count_aggregation',
+          bucket_count: results.length,
+          count_field: params.count,
+          truncated_by_byte_cap: truncatedByByteCap,
+          ...(oversizedFirstRecord ? { oversized_first_record: true } : {}),
+          ...(truncatedByByteCap
+            ? {
+                returned_before_cap: returnedBeforeCap,
+                max_bytes: maxBytes
+              }
+            : {})
+        };
+      } else {
+        processed.enhanced_metadata = {
+          detail,
+          result_count: results.length,
+          total_matching: total,
+          has_more_results: skip + results.length < total,
+          truncated_by_byte_cap: truncatedByByteCap,
+          ...(oversizedFirstRecord ? { oversized_first_record: true } : {}),
+          ...(truncatedByByteCap
+            ? {
+                returned_before_cap: returnedBeforeCap,
+                max_bytes: maxBytes,
+                ...(nextSkip !== undefined ? { next_skip: nextSkip } : {}),
+                truncation_hint: oversizedFirstRecord
+                  ? 'First matching record exceeded max_bytes. Retry with detail:"summary", narrower sections/fields, or a higher max_bytes.'
+                  : 'Use detail:"summary", sections:[...], fields:[...], or smaller limit/skip to retrieve remaining records.'
+              }
+            : {}),
+          search_categories: this.categorizeResults(rawResults as Record<string, unknown>[], params.method),
+          data_quality_score: this.calculateDataQuality(rawResults as Record<string, unknown>[])
+        };
+      }
+      return processed;
+    };
+
+    // Measure actual empty-results envelope size first
+    const maxBytes = params.max_bytes ?? (params.detail === 'full' ? 500_000 : 100_000);
+    const emptyNormal = buildProcessed([], params.detail ?? 'standard', false, false, rawResults.length, maxBytes);
+    const emptyNormalBytes = this.measureMcpEnvelopeBytes(emptyNormal);
+
+    // If the verbose normal envelope itself fits within maxBytes, shape & cap normally, then verify exact serialized fit
+    if (emptyNormalBytes <= maxBytes) {
+      const shaped = shapeAndCapResults(rawResults, params, searchType, emptyNormalBytes);
+      let kept = shaped.results;
+      let truncated = shaped.truncatedByByteCap;
+      let oversized = shaped.oversizedFirstRecord;
+      let nextSkip = shaped.nextSkip;
+
+      let candidate = buildProcessed(kept, shaped.detail, truncated, oversized, shaped.returnedBeforeCap, shaped.maxBytes, nextSkip);
+      while (kept.length > 0 && this.measureMcpEnvelopeBytes(candidate) > maxBytes) {
+        kept = kept.slice(0, -1);
+        truncated = true;
+        oversized = kept.length === 0 && shaped.returnedBeforeCap > 0;
+        nextSkip = !isCountQuery && kept.length > 0 ? skip + kept.length : undefined;
+        candidate = buildProcessed(kept, shaped.detail, truncated, oversized, shaped.returnedBeforeCap, shaped.maxBytes, nextSkip);
+      }
+
+      if (this.measureMcpEnvelopeBytes(candidate) <= maxBytes) {
+        return candidate;
+      }
+    }
+
+    // Compact fallback when max_bytes is very tight (e.g. 1024 bytes) so the final MCP text NEVER exceeds max_bytes
+    const compactShell = (
+      results: Record<string, unknown>[],
+      truncated: boolean,
+      oversized: boolean,
+      nextSkip?: number
+    ): Record<string, unknown> => ({
+      success: true,
+      query: params.search_term || '',
+      search_type: searchType,
+      total_results: total,
+      results,
+      summary: this.generateSummary({ ...apiResponse, results }, params, oversized ? maxBytes : undefined),
+      enhanced_metadata: isCountQuery
+        ? {
+            result_type: 'count_aggregation',
+            bucket_count: results.length,
+            truncated_by_byte_cap: truncated,
+            ...(oversized ? { oversized_first_record: true } : {})
+          }
+        : {
+            result_count: results.length,
+            total_matching: total,
+            has_more_results: skip + results.length < total,
+            truncated_by_byte_cap: truncated,
+            ...(oversized ? { oversized_first_record: true } : {}),
+            ...(nextSkip !== undefined ? { next_skip: nextSkip } : {})
+          }
+    });
+
+    const compactEmptyBytes = this.measureMcpEnvelopeBytes(compactShell([], true, true));
+    const shaped = shapeAndCapResults(rawResults, params, searchType, compactEmptyBytes);
+    let kept = shaped.results;
+    let truncated = shaped.truncatedByByteCap;
+    let oversized = shaped.oversizedFirstRecord;
+    let nextSkip = shaped.nextSkip;
+
+    let candidate = compactShell(kept, truncated, oversized, nextSkip);
+    while (kept.length > 0 && this.measureMcpEnvelopeBytes(candidate) > maxBytes) {
+      kept = kept.slice(0, -1);
+      truncated = true;
+      oversized = kept.length === 0 && shaped.returnedBeforeCap > 0;
+      nextSkip = !isCountQuery && kept.length > 0 ? skip + kept.length : undefined;
+      candidate = compactShell(kept, truncated, oversized, nextSkip);
+    }
+
+    // Final fixed-size bounded fallback omitting variable-length query text (e.g. long multibyte search terms)
+    if (this.measureMcpEnvelopeBytes(candidate) > maxBytes) {
+      return {
+        success: true,
+        search_type: searchType,
+        total_results: total,
+        results: [],
+        summary: isCountQuery
+          ? `Matched ${total} count buckets; exceeded max_bytes (${maxBytes}). Increase max_bytes.`
+          : `Matched ${total} records; exceeded max_bytes (${maxBytes}). Increase max_bytes or narrow fields.`,
+        enhanced_metadata: isCountQuery
+          ? {
+              result_type: 'count_aggregation',
+              bucket_count: 0,
+              truncated_by_byte_cap: true,
+              oversized_first_record: rawResults.length > 0
+            }
+          : {
+              result_count: 0,
+              total_matching: total,
+              has_more_results: total > 0,
+              truncated_by_byte_cap: true,
+              oversized_first_record: rawResults.length > 0
+            }
       };
     }
 
-    return processed;
+    return candidate;
   }
 
-  private generateSummary(apiResponse: Record<string, unknown>, params: FdaRequestParams): string {
+  private generateSummary(
+    apiResponse: Record<string, unknown>,
+    params: FdaRequestParams,
+    oversizedMaxBytes?: number
+  ): string {
     const resultCount = (apiResponse.results as any)?.length || 0;
     const totalResults = (apiResponse.metadata as any)?.total ?? resultCount;
     const searchType = params.search_type || 'general';
     const entity = params.method === 'lookup_drug' ? 'drugs' : 'devices';
 
     if (params.count) {
+      if (oversizedMaxBytes !== undefined && resultCount === 0 && totalResults > 0) {
+        return `Matched ${totalResults} count buckets grouped by ${params.count}, but the response exceeded max_bytes (${oversizedMaxBytes} bytes). Retry with a higher max_bytes or smaller limit.`;
+      }
       if (resultCount === 0) {
         return `No count buckets found for "${params.search_term}" grouped by ${params.count} in ${searchType} search.`;
       }
       return `Returned ${resultCount} count buckets grouped by ${params.count} for "${params.search_term}" in ${searchType} search.`;
+    }
+
+    if (oversizedMaxBytes !== undefined && resultCount === 0 && totalResults > 0) {
+      return `Found ${totalResults} ${entity} matching "${params.search_term}" in ${searchType} search, but the first record exceeded the max_bytes budget (${oversizedMaxBytes} bytes). Retry with detail:"summary", narrower sections/fields, or a higher max_bytes.`;
     }
 
     if (resultCount === 0) {

@@ -37,6 +37,8 @@ export type FdaSearchType =
 // FDA Request Parameters
 // ============================================================================
 
+export type FdaDetailLevel = 'summary' | 'standard' | 'full';
+
 export interface FdaRequestParams {
   method: FdaMethod;
   search_term?: string;
@@ -46,6 +48,12 @@ export interface FdaRequestParams {
   count?: string;
   pharm_class?: string;
   field_exists?: string;
+
+  // Response shaping & size control
+  detail?: FdaDetailLevel;
+  sections?: string[];
+  fields?: string[];
+  max_bytes?: number;
 
   // FAERS Adverse Event filters
   receivedate?: string;

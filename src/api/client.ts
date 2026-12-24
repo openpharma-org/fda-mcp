@@ -115,13 +115,86 @@ function wrapClauseIfNeeded(clause: string): string {
   return trimmed;
 }
 
+interface InFlightRequest<T> {
+  promise: Promise<T>;
+  controller: AbortController;
+  subscribers: number;
+}
+
+const DISPLAY_ONLY_PARAM_KEYS = new Set([
+  'detail',
+  'sections',
+  'fields',
+  'max_bytes'
+]);
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Operation cancelled'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Operation cancelled'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function waitWithCallerSignal<T>(
+  sharedPromise: Promise<T>,
+  callerSignal?: AbortSignal,
+  onCallerAbort?: () => void
+): Promise<T> {
+  if (!callerSignal) {
+    return sharedPromise;
+  }
+  if (callerSignal.aborted) {
+    onCallerAbort?.();
+    return Promise.reject(
+      errorHandler.createError(
+        FdaErrorType.API_ERROR,
+        'Request cancelled by caller',
+        'OPERATION_CANCELLED'
+      )
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      onCallerAbort?.();
+      reject(
+        errorHandler.createError(
+          FdaErrorType.API_ERROR,
+          'Request cancelled by caller',
+          'OPERATION_CANCELLED'
+        )
+      );
+    };
+    callerSignal.addEventListener('abort', onAbort, { once: true });
+    sharedPromise.then(
+      (value) => {
+        callerSignal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        callerSignal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 export class FdaApiClient {
   private baseUrl: string;
   private timeout: number;
   private retryAttempts: number;
   private userAgent: string;
   private deduplicationEnabled: boolean;
-  private ongoingRequests: Map<string, Promise<FdaResponse>>;
+  private ongoingRequests: Map<string, InFlightRequest<FdaResponse>>;
   private requestStats: {
     totalRequests: number;
     deduplicatedRequests: number;
@@ -427,13 +500,17 @@ export class FdaApiClient {
     return queryParams;
   }
 
-  private async makeRequest(
+  /**
+   * Fetch and parse JSON while keeping the timeout deadline active across BOTH
+   * headers AND response-body transfer.
+   */
+  private async fetchAndParseJson(
     url: string,
     requestId: string,
     options: RequestOptions = {}
-  ): Promise<Response> {
+  ): Promise<{ results?: unknown[]; meta?: Record<string, unknown>; [key: string]: unknown }> {
     const controller = new AbortController();
-    const timeoutMs = options.timeout || this.timeout;
+    const timeoutMs = options.timeout ?? this.timeout;
     let timedOut = false;
     const timeoutId = setTimeout(() => {
       timedOut = true;
@@ -454,7 +531,7 @@ export class FdaApiClient {
       // Add API key if available (openFDA accepts HTTP Basic with the API key as username)
       const apiKey = process.env.FDA_API_KEY?.trim();
       if (apiKey) {
-        if (config.getConfig().fdaApiBaseUrl.includes('api.fda.gov')) {
+        if (this.baseUrl.includes('api.fda.gov')) {
           headers['Authorization'] = `Basic ${Buffer.from(`${apiKey}:`).toString('base64')}`;
         } else {
           headers['Authorization'] = `Bearer ${apiKey}`;
@@ -478,7 +555,8 @@ export class FdaApiClient {
       const duration = Date.now() - startTime;
       logger.apiResponse(url, response.status, duration, requestId);
 
-      return response;
+      // Parse body while timeoutId is still active so stalled body transfers respect the deadline
+      return await this.processResponse(response, requestId);
     } catch (error) {
       if (timedOut) {
         throw errorHandler.createError(
@@ -520,7 +598,8 @@ export class FdaApiClient {
       if (response.status === 404 && (parsedError?.error?.code === 'NOT_FOUND' || /no matches found/i.test(errorText))) {
         return {
           results: [],
-          meta: { results: { total: 0, skip: 0, limit: 0 } }
+          meta: { results: { total: 0, skip: 0, limit: 0 } },
+          _notFound: true
         };
       }
 
@@ -594,17 +673,34 @@ export class FdaApiClient {
   private async executeWithRetry<T>(
     operation: () => Promise<T>,
     requestId: string,
-    context: string
+    context: string,
+    signal?: AbortSignal
   ): Promise<T> {
     let lastError: FdaError | undefined;
 
     for (let attempt = 0; attempt <= this.retryAttempts; attempt++) {
+      if (signal?.aborted) {
+        throw errorHandler.createError(
+          FdaErrorType.API_ERROR,
+          'Request cancelled by caller',
+          'OPERATION_CANCELLED',
+          undefined,
+          undefined,
+          requestId
+        );
+      }
+
       try {
         return await operation();
       } catch (error) {
         lastError = errorHandler.handleApiError(error, context, requestId);
 
-        if (attempt === this.retryAttempts || !errorHandler.isRetryableError(lastError)) {
+        if (
+          signal?.aborted ||
+          lastError.code === 'OPERATION_CANCELLED' ||
+          attempt === this.retryAttempts ||
+          !errorHandler.isRetryableError(lastError)
+        ) {
           break;
         }
 
@@ -618,7 +714,18 @@ export class FdaApiClient {
           operation: context
         });
 
-        await new Promise(resolve => setTimeout(resolve, delay));
+        try {
+          await sleepWithAbort(delay, signal);
+        } catch {
+          throw errorHandler.createError(
+            FdaErrorType.API_ERROR,
+            'Request cancelled by caller',
+            'OPERATION_CANCELLED',
+            undefined,
+            undefined,
+            requestId
+          );
+        }
       }
     }
 
@@ -626,11 +733,11 @@ export class FdaApiClient {
   }
 
   /**
-   * Generate a unique key for request deduplication
+   * Generate a canonical upstream request key for deduplication (excludes display-only params)
    */
   private generateRequestKey(params: FdaRequestParams): string {
     const entries = Object.entries(params as unknown as Record<string, unknown>)
-      .filter(([, value]) => value !== undefined && value !== '')
+      .filter(([key, value]) => !DISPLAY_ONLY_PARAM_KEYS.has(key) && value !== undefined && value !== '')
       .sort(([a], [b]) => a.localeCompare(b));
     return JSON.stringify(Object.fromEntries(entries));
   }
@@ -649,63 +756,122 @@ export class FdaApiClient {
     };
   }
 
-  public async search(params: FdaRequestParams, requestId: string): Promise<FdaResponse> {
+  /**
+   * Execute a direct OpenFDA JSON query through the shared transport (auth, timeout, retry, 404/429 handling).
+   */
+  public async rawQuery(
+    endpoint: string,
+    queryParams: URLSearchParams,
+    requestId: string,
+    options: RequestOptions = {}
+  ): Promise<{ results?: unknown[]; meta?: Record<string, unknown>; [key: string]: unknown }> {
+    const url = this.buildUrl(endpoint, queryParams);
+    return this.executeWithRetry(
+      () => this.fetchAndParseJson(url, requestId, options),
+      requestId,
+      'rawQuery',
+      options.signal
+    );
+  }
+
+  public async search(params: FdaRequestParams, requestId: string, options: RequestOptions = {}): Promise<FdaResponse> {
     this.requestStats.totalRequests++;
 
-    const executeSearch = async (): Promise<FdaResponse> => {
+    const executeSearch = async (signal?: AbortSignal): Promise<FdaResponse> => {
       const effectiveSearchType = resolveDefaultSearchType(params.method, params.search_type);
       const endpoint = this.getEndpoint(params.method, effectiveSearchType);
       const queryParams = this.buildQueryParams(params);
       const url = this.buildUrl(endpoint, queryParams);
 
-      const response = await this.makeRequest(url, requestId);
-      const data = await this.processResponse(response, requestId);
+      const data = await this.fetchAndParseJson(url, requestId, {
+        timeout: options.timeout,
+        signal
+      });
 
       return this.transformResponse(data, params, queryParams.get('search') || '', effectiveSearchType, requestId);
     };
 
     // Skip deduplication if disabled
     if (!this.deduplicationEnabled) {
-      return this.executeWithRetry(executeSearch, requestId, 'search');
+      return this.executeWithRetry(() => executeSearch(options.signal), requestId, 'search', options.signal);
     }
 
-    // Generate unique key for this request
     const requestKey = this.generateRequestKey(params);
+    const existing = this.ongoingRequests.get(requestKey);
 
-    // Check if identical request is already in progress
-    if (this.ongoingRequests.has(requestKey)) {
+    if (existing && !existing.controller.signal.aborted && existing.subscribers > 0) {
       this.requestStats.deduplicatedRequests++;
+      existing.subscribers++;
 
       logger.debug('Request deduplication: using existing request', {
         requestKey: requestKey.substring(0, 50) + '...',
+        subscribers: existing.subscribers,
         deduplicationRate: this.getRequestStats().deduplicationRate
       }, {
         component: 'FDA_API_CLIENT',
         requestId
       });
 
-      // Return the existing promise
-      return this.ongoingRequests.get(requestKey)!;
+      let released = false;
+      const releaseSubscriber = () => {
+        if (released) return;
+        released = true;
+        existing.subscribers = Math.max(0, existing.subscribers - 1);
+        if (existing.subscribers === 0) {
+          if (this.ongoingRequests.get(requestKey) === existing) {
+            this.ongoingRequests.delete(requestKey);
+          }
+          existing.controller.abort();
+        }
+      };
+
+      try {
+        return await waitWithCallerSignal(existing.promise, options.signal, releaseSubscriber);
+      } finally {
+        releaseSubscriber();
+      }
     }
 
-    // Create new request promise
-    const requestPromise = this.executeWithRetry(executeSearch, requestId, 'search');
+    // Create new shared in-flight request backed by its own AbortController
+    const sharedController = new AbortController();
+    const requestPromise = this.executeWithRetry(
+      () => executeSearch(sharedController.signal),
+      requestId,
+      'search',
+      sharedController.signal
+    );
+    // Prevent unhandled rejection if all callers cancel before underlying promise settles
+    requestPromise.catch(() => {});
 
-    // Store the promise for deduplication and clean up without creating a detached rejecting chain
-    this.ongoingRequests.set(requestKey, requestPromise);
+    const entry: InFlightRequest<FdaResponse> = {
+      promise: requestPromise,
+      controller: sharedController,
+      subscribers: 1
+    };
+    this.ongoingRequests.set(requestKey, entry);
+
+    let released = false;
+    const releaseSubscriber = () => {
+      if (released) return;
+      released = true;
+      entry.subscribers = Math.max(0, entry.subscribers - 1);
+      if (entry.subscribers === 0) {
+        if (this.ongoingRequests.get(requestKey) === entry) {
+          this.ongoingRequests.delete(requestKey);
+        }
+        entry.controller.abort();
+      }
+    };
 
     try {
-      return await requestPromise;
+      return await waitWithCallerSignal(requestPromise, options.signal, releaseSubscriber);
     } finally {
-      this.ongoingRequests.delete(requestKey);
-
-      logger.debug('Request completed, cleaned up from deduplication cache', {
-        requestKey: requestKey.substring(0, 50) + '...',
-        ongoingRequests: this.ongoingRequests.size
-      }, {
-        component: 'FDA_API_CLIENT',
-        requestId
-      });
+      releaseSubscriber();
+      requestPromise.finally(() => {
+        if (this.ongoingRequests.get(requestKey) === entry) {
+          this.ongoingRequests.delete(requestKey);
+        }
+      }).catch(() => {});
     }
   }
 
@@ -745,14 +911,16 @@ export class FdaApiClient {
 
   public async healthCheck(requestId: string): Promise<boolean> {
     try {
-      const url = this.buildUrl('/drug/drugsfda.json', new URLSearchParams([
-        ['search', 'sponsor_name:pfizer'],
-        ['limit', '1']
-      ]));
-
-      const response = await this.makeRequest(url, requestId, { timeout: 5000 });
-      await response.body?.cancel().catch(() => {});
-      return response.ok;
+      await this.rawQuery(
+        '/drug/drugsfda.json',
+        new URLSearchParams([
+          ['search', 'sponsor_name:pfizer'],
+          ['limit', '1']
+        ]),
+        requestId,
+        { timeout: 5000 }
+      );
+      return true;
     } catch (error) {
       logger.error('FDA API health check failed', error as Error, {
         component: 'FDA_API_CLIENT',
@@ -803,4 +971,16 @@ export class FdaApiClient {
   public setRetryAttempts(attempts: number): void {
     this.retryAttempts = attempts;
   }
+}
+
+let sharedClientInstance: FdaApiClient | null = null;
+
+/**
+ * Shared singleton OpenFDA HTTP client for unified deduplication, auth, retries, and timeout handling
+ */
+export function getSharedFdaClient(): FdaApiClient {
+  if (!sharedClientInstance) {
+    sharedClientInstance = new FdaApiClient();
+  }
+  return sharedClientInstance;
 }
