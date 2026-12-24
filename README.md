@@ -1,765 +1,199 @@
 # Unofficial FDA MCP Server
 
-A comprehensive Model Context Protocol (MCP) server that provides advanced pharmaceutical intelligence through the FDA's openFDA database, Orange Book, and Purple Book. This server combines real-time data access with locally-cached patent, exclusivity, and biosimilar data to deliver actionable insights for:
+This Model Context Protocol (MCP) server connects AI clients to the FDA openFDA API, the FDA Orange Book, and the FDA Purple Book. You can use it to look up drug identities, read and compare prescribing labels, run FAERS adverse-event analyses, check drug approvals and FDA review documents, monitor ongoing recalls and shortages, and query local patent, exclusivity, and biosimilar records.
 
-- **Drug Safety & Adverse Events**: Real-time FAERS data and safety alerts
-- **Patent Intelligence**: Patent cliffs, loss of exclusivity (LOE) analysis, generic entry forecasting
-- **Therapeutic Equivalents**: AB-rated generic alternatives and substitutability
-- **Biosimilar Intelligence**: Biosimilar approvals and interchangeability designations
-- **Regulatory Intelligence**: FDA approvals, recalls, and drug shortages
-- **Competitive Analysis**: Market exclusivity periods and competitive landscape
+## Requirements
 
-**Key Features:**
-- **Fast Queries**: <10ms response time for Orange/Purple Book data after initial setup
-- **Auto-Updates**: Automatic monthly data downloads and caching
-- **Comprehensive Coverage**: 47,000+ drug products, 21,000+ patents, 2,000+ biologics
-- **Zero Configuration**: Works out of the box with automatic data downloads
+- Node.js `^22.13.0` or `>=24.0.0` (the server uses Node's built-in `node:sqlite` module, so no native C++ build is required).
+- Optional: set `FDA_API_KEY` in the environment to raise your openFDA rate limit.
 
-## Usage
+## Setup
+
+Install dependencies and compile the TypeScript source before you connect an MCP client:
+
+```bash
+npm install
+npm run build
+```
+
+Add the compiled server to your MCP client configuration (add `"FDA_API_KEY"` inside `"env"` only if you have an openFDA API key; omit it otherwise so that no placeholder credential is sent):
 
 ```json
 {
   "mcpServers": {
-    "fda-mcp-server": {
+    "fda-mcp": {
       "command": "node",
-      "args": ["/path/to/fda-mcp-server/build/index.js"],
+      "args": ["/absolute/path/to/fda-mcp/build/index.js"],
       "env": {}
     }
   }
 }
 ```
 
-## What's New: Orange Book & Purple Book Integration
+## Available Tools
 
-This server now includes comprehensive FDA Orange Book and Purple Book data for pharmaceutical intelligence:
+All six tools are read-only (`readOnlyHint: true`) and return compact JSON with execution metadata. The five focused research tools also include a structured `provenance` block.
 
-### Orange Book (Drug Patents & Generic Equivalents)
-- **47,486 drug products** with approval dates and marketing status
-- **21,126 patents** with expiration dates and use codes
-- **2,444 exclusivity periods** (orphan, pediatric, new clinical studies, etc.)
-- **Therapeutic Equivalence (TE) Codes**: Identify AB-rated generics pharmacists can substitute
-- **Patent Cliff Analysis**: Forecast generic entry dates and loss of exclusivity
+| Tool | Purpose |
+| --- | --- |
+| `resolve_drug` | Resolve a brand name, generic name, active ingredient, NDA/ANDA/BLA number, UNII, or RxCUI into a canonical identity record with lookup hints for ChEMBL, Open Targets, ClinicalTrials.gov, and PubMed. |
+| `get_label_sections` | Retrieve specific sections of an FDA drug label (for example, `boxed_warning`, `indications_and_usage`, `dosage_and_administration`, `adverse_reactions`, and `clinical_studies`) with SPL `set_id`, `version`, and `effective_date`. |
+| `compare_labels` | Compare selected FDA drug label sections across 2 to 5 drugs side by side. |
+| `summarise_adverse_events` | Build a FAERS safety cohort summary (total reports, serious outcomes, and top MedDRA Preferred Terms), an optional comparator cohort, and a 2x2 disproportionality table (ROR and PRR with 95% confidence intervals). |
+| `get_approval_history` | Retrieve Drugs@FDA final original approvals (`AP`), tentative approvals (`TA`), review priority, supplements, and FDA review document links (distinguishing PDF files from review index webpages). |
+| `fda_info` | Unified tool that supports all openFDA drug and device endpoints, Orange Book patent and therapeutic-equivalence queries, and Purple Book biosimilar queries. |
 
-### Purple Book (Biologics & Biosimilars)
-- **2,168 biological products** including reference products and biosimilars
-- **Interchangeability designations**: Know which biosimilars can be substituted by pharmacists
-- **Licensing dates and applicants** for all biologics
-- **Reference product mapping**: Links biosimilars to their reference products
-- **Market exclusivity tracking** including orphan drug exclusivity
+---
 
-## API Reference
+### `resolve_drug`
 
-### Tool: `fda_info`
+Use `resolve_drug` to establish a drug's identifiers before you query other databases. The resolver ranks individual products before it aggregates fields, so single-ingredient exact matches take precedence over combination products. Combination or secondary matches appear in `other_matched_products`.
 
-Unified tool for FDA drug information lookup, safety data, and pharmaceutical intelligence.
+```json
+{
+  "query": "pembrolizumab",
+  "include_orange_purple_book": true
+}
+```
 
-#### Parameters
+### `get_label_sections` and `compare_labels`
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `method` | string | Yes | - | Operation type: `lookup_drug`, `search_orange_book`, `get_therapeutic_equivalents`, `get_patent_exclusivity`, `analyze_patent_cliff`, `search_purple_book`, `get_biosimilar_interchangeability` |
-| `search_term` | string | Conditional | - | Search term or complex query (supports AND/OR, wildcards, ranges, field combinations) |
-| `drug_name` | string | Conditional | - | Drug name for Orange/Purple Book searches |
-| `nda_number` | string | Conditional | - | NDA number for patent/exclusivity lookup |
-| `reference_product` | string | Conditional | - | Reference product name for biosimilar interchangeability |
-| `include_generics` | boolean | No | true | Include generic products in Orange Book searches |
-| `years_ahead` | integer | No | 5 | Years ahead for patent cliff analysis |
-| `search_type` | string | No | `general` | Type of search: `general`, `label`, `adverse_events`, `recalls`, `shortages` |
-| `fields_for_general` | string | No | - | Specific field for general drug data searches (34 available fields) |
-| `fields_for_adverse_events` | string | No | - | Specific field for adverse events searches (66 available fields) |
-| `fields_for_label` | string | No | - | Specific field for label searches (167 available fields) |
-| `fields_for_recalls` | string | No | - | Specific field for recalls and enforcement searches (39 available fields) |
-| `fields_for_shortages` | string | No | - | Specific field for drug shortages searches (44 available fields) |
-| `limit` | integer | No | 10 | Maximum results to return (1-100) |
+Full FDA drug labels often exceed 100,000 characters. Use `get_label_sections` to retrieve only the sections that you need, or use `compare_labels` to compare 2 to 5 drugs across the same sections.
+
+```json
+{
+  "drug_name": "Doxil",
+  "sections": ["boxed_warning", "indications_and_usage", "dosage_and_administration"],
+  "max_chars_per_section": 4000,
+  "limit": 1
+}
+```
+
+```json
+{
+  "drugs": ["Doxil", "Adriamycin"],
+  "sections": ["boxed_warning", "indications_and_usage", "adverse_reactions"],
+  "max_chars_per_section": 2000
+}
+```
+
+### `summarise_adverse_events`
+
+Use `summarise_adverse_events` to obtain reproducible FAERS report counts and 2x2 disproportionality statistics (Reporting Odds Ratio and Proportional Reporting Ratio with Woolf 95% confidence intervals). Each drug's ROR and PRR are calculated against the FAERS background population. When you pass `comparator_drug`, the tool returns a second independent cohort against the same FAERS background rather than a direct head-to-head ratio.
+
+```json
+{
+  "drug_name": "doxorubicin",
+  "comparator_drug": "epirubicin",
+  "reaction": "Cardiotoxicity",
+  "serious_only": false,
+  "receivedate": "[20200101 TO 20251231]",
+  "top_reactions_limit": 15
+}
+```
+
+**FAERS limitations:**
+- FAERS is a spontaneous reporting system that combines mandatory manufacturer reports with voluntary reports from healthcare professionals and consumers; counts measure reporting volume rather than clinical incidence.
+- Cohorts include all reports that mention the drug in any role (suspect, concomitant, or interacting) because the openFDA search API flattens `patient.drug` arrays and cannot bind `drugcharacterization` to a single drug entry.
+- ROR and PRR measure disproportionality within FAERS and do not establish causality.
+
+### `get_approval_history`
+
+Use `get_approval_history` with either `drug_name` or `application_number` to inspect Drugs@FDA approval timelines and FDA review documents. Final original approvals (`status: "AP"`) appear in `original_approvals`, whereas tentative approvals (`status: "TA"`) appear in `other_original_submissions`. Original-submission review documents appear before supplement documents.
+
+```json
+{
+  "application_number": "NDA205552",
+  "include_supplements": true,
+  "limit": 5
+}
+```
+
+### `fda_info`
+
+Use `fda_info` for direct openFDA queries across drugs and devices, or for local Orange Book and Purple Book queries.
 
 #### Methods
 
-##### OpenFDA API Methods
+| Method | Data source | Required input |
+| --- | --- | --- |
+| `lookup_drug` | openFDA (`general`, `label`, `adverse_events`, `recalls`, `shortages`, `substance`) | `search_term` |
+| `lookup_device` | openFDA (`device_registration`, `device_pma`, `device_510k`, `device_udi`, `device_recalls`, `device_adverse_events`, `device_classification`) | `search_term` |
+| `search_orange_book` | Local SQLite Orange Book | `drug_name` or `search_term` |
+| `get_therapeutic_equivalents` | Local SQLite Orange Book | `drug_name` or `search_term` |
+| `get_patent_exclusivity` | Local SQLite Orange Book | `nda_number` or `search_term` |
+| `analyze_patent_cliff` | Local SQLite Orange Book | `drug_name` or `search_term` |
+| `search_purple_book` | Local SQLite Purple Book | `drug_name` or `search_term` |
+| `get_biosimilar_interchangeability` | Local SQLite Purple Book | `reference_product`, `drug_name`, or `search_term` |
 
-###### Unified Drug Lookup (`lookup_drug`)
+#### Response Size Controls on `fda_info`
 
-Search for comprehensive drug information with different search types and optional field targeting:
+Every `lookup_drug` and `lookup_device` call supports four response-shaping parameters:
 
-**Comprehensive Search (All Fields):**
+- `detail`: `"summary"`, `"standard"` (default), or `"full"`.
+- `sections`: array of label section names for `search_type: "label"`.
+- `fields`: array of dot-paths to project from each record (supports nested arrays such as `products.active_ingredients.name`).
+- `max_bytes`: hard byte limit on the serialized JSON text payload (`1024` to `2000000`; defaults to `100000` for compact modes and `500000` for `"full"`).
+
+If the byte cap trims records on a non-count search and at least one record fits, the response includes `truncated_by_byte_cap: true` and `next_skip` so that you can paginate without repeating records. Count aggregations and oversized first records omit `next_skip`. If the first matching record exceeds `max_bytes`, the response preserves the total match count and instructs you to narrow `detail`, `sections`, or `fields`, or to raise `max_bytes`.
+
+#### FAERS Filters on `fda_info`
+
+When `search_type` is `"adverse_events"`, `fda_info` compiles structured filter parameters into the openFDA `search` expression. Supported filters include `receivedate`, `transmissiondate`, `receiptdate`, `patient_sex`, `patient_age_group`, `patient_onset_age`, `patient_weight`, `serious`, `seriousness_death`, `seriousness_hospitalization`, `seriousness_life_threatening`, `seriousness_disabling`, `seriousness_congenital_anomali`, `seriousness_other`, `drug_medicinal_product`, `drug_characterization`, `drug_indication`, `drug_administration_route`, `drug_start_date`, `drug_end_date`, `openfda_brand_name`, `openfda_generic_name`, `openfda_manufacturer_name`, `openfda_pharm_class_epc`, `openfda_pharm_class_moa`, `openfda_pharm_class_pe`, `openfda_pharm_class_cs`, `reaction_meddra_pt`, `reaction_outcome`, `occur_country`, `primary_source_country`, `safety_report_id`, `report_type`, `company_numb`, and `fulfill_expedite_criteria`.
+
+If you pass an adverse-event filter to another `search_type` or to an Orange/Purple Book method, the server rejects the request with a validation error instead of silently ignoring the filter.
+
+## OpenFDA Query Syntax
+
+Use standard spaces around `AND`, `OR`, and `TO` in `search_term`. Do not write `+AND+`, `+OR+`, or `+TO+`, because the server URL-encodes the `search` parameter automatically. Enclose multi-word phrases in double quotes so that openFDA matches the full phrase.
+
+**Exact multi-word drug search:**
 ```json
 {
   "method": "lookup_drug",
-  "search_term": "aspirin",
-  "search_type": "general"
-}
-```
-
-**Field-Specific Search:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "Discontinued",
-  "search_type": "general",
-  "fields_for_general": "products.marketing_status"
-}
-```
-
-**Complex Boolean Query:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "openfda.generic_name:aspirin+AND+products.dosage_form:TABLET",
-  "search_type": "general"
-}
-```
-
-**Drug Labels and Prescribing Information:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "Lipitor",
-  "search_type": "label"
-}
-```
-
-**Label Field-Specific Search:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "pregnancy",
-  "search_type": "label",
-  "fields_for_label": "warnings"
-}
-```
-
-**Adverse Events and Safety Data:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "metformin",
+  "search_term": "patient.drug.medicinalproduct:\"trastuzumab deruxtecan\"",
   "search_type": "adverse_events",
-  "limit": 25
-}
-```
-
-**Drug Recalls and Safety Alerts:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "insulin",
-  "search_type": "recalls",
-  "limit": 20
-}
-```
-
-**Drug Shortages:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "bupivacaine",
-  "search_type": "shortages",
+  "serious": "1",
   "limit": 10
 }
 ```
 
-##### Orange Book Methods (Patents & Generic Equivalents)
-
-The Orange Book provides information on drug patents, exclusivity, and therapeutic equivalence. Data is automatically downloaded and cached locally for fast queries (<10ms after initial setup).
-
-###### Search Orange Book (`search_orange_book`)
-
-Search for brand and generic drug products by name:
-
-```json
-{
-  "method": "search_orange_book",
-  "drug_name": "Lipitor",
-  "include_generics": true
-}
-```
-
-Returns brand products and generic alternatives with approval dates, applicants, TE codes, and marketing status.
-
-###### Get Therapeutic Equivalents (`get_therapeutic_equivalents`)
-
-Find AB-rated generic equivalents that are therapeutically equivalent to the reference listed drug:
-
-```json
-{
-  "method": "get_therapeutic_equivalents",
-  "drug_name": "fluoxetine"
-}
-```
-
-Returns the Reference Listed Drug (RLD) plus all AB-rated and non-AB generics. AB-rated generics can be substituted by pharmacists.
-
-###### Get Patent & Exclusivity Data (`get_patent_exclusivity`)
-
-Look up all patents and exclusivity periods for a drug by NDA number:
-
-```json
-{
-  "method": "get_patent_exclusivity",
-  "nda_number": "020702"
-}
-```
-
-Returns active patents with expiration dates, patent use codes, and FDA exclusivity periods.
-
-###### Analyze Patent Cliff (`analyze_patent_cliff`)
-
-Analyze when a drug will lose patent/exclusivity protection and face generic competition:
-
-```json
-{
-  "method": "analyze_patent_cliff",
-  "drug_name": "Trikafta",
-  "years_ahead": 10
-}
-```
-
-Returns patent timeline, next expiration dates, estimated generic entry date, and years until loss of exclusivity (LOE).
-
-##### Purple Book Methods (Biologics & Biosimilars)
-
-The Purple Book provides information on licensed biological products and biosimilar/interchangeable products. Data is automatically downloaded monthly and cached locally.
-
-###### Search Purple Book (`search_purple_book`)
-
-Search for biological products and their biosimilars:
-
-```json
-{
-  "method": "search_purple_book",
-  "drug_name": "adalimumab"
-}
-```
-
-Returns the reference biological product and all approved biosimilars with licensing dates, applicants, and interchangeability status.
-
-###### Get Biosimilar Interchangeability (`get_biosimilar_interchangeability`)
-
-Check which biosimilars are designated as interchangeable (can be substituted by pharmacists):
-
-```json
-{
-  "method": "get_biosimilar_interchangeability",
-  "reference_product": "Humira"
-}
-```
-
-Returns interchangeable biosimilars (pharmacy can substitute without prescriber) and similar but non-interchangeable biosimilars (requires new prescription).
-
-## Complex Query Syntax
-
-The FDA MCP Server supports powerful openFDA query syntax for advanced searches:
-
-### Boolean Operators
-
-**AND Queries** - Find results matching multiple criteria:
+**Boolean query:**
 ```json
 {
   "method": "lookup_drug",
-  "search_term": "openfda.generic_name:ibuprofen+AND+products.dosage_form:TABLET",
-  "search_type": "general"
-}
-```
-
-**OR Queries** - Find results matching any criteria:
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "openfda.generic_name:ibuprofen+OR+openfda.brand_name:advil",
-  "search_type": "general"
-}
-```
-
-### Wildcard Patterns
-
-**Prefix wildcards** - Find names starting with a pattern:
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "child*",
+  "search_term": "openfda.generic_name:\"ibuprofen\" AND products.dosage_form:\"TABLET\"",
   "search_type": "general",
-  "fields_for_general": "openfda.brand_name"
+  "detail": "summary"
 }
 ```
 
-**General wildcards** - Find any field containing a pattern:
+**Count aggregation (use `.exact` on text fields):**
 ```json
 {
   "method": "lookup_drug",
-  "search_term": "*5*",
-  "search_type": "general"
-}
-```
-
-### Range Queries
-
-**Age ranges** - Find adverse events for specific age groups:
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "patient.patientonsetage:[65+TO+*]",
-  "search_type": "adverse_events"
-}
-```
-
-**Date ranges** - Find events within date ranges:
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "receiptdate:[2023-01-01+TO+2023-12-31]",
-  "search_type": "adverse_events"
-}
-```
-
-### Special Modifiers
-
-**Field exists** - Find records where a field has any value:
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "_exists_:serious",
-  "search_type": "adverse_events"
-}
-```
-
-**Field missing** - Find records where a field is empty:
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "_missing_:companynumb",
-  "search_type": "adverse_events"
-}
-```
-
-### Complex Multi-Field Examples
-
-**Advanced adverse events** - Serious events in elderly patients:
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "patient.drug.medicinalproduct:acetaminophen+AND+serious:1+AND+patient.patientonsetage:[65+TO+*]",
-  "search_type": "adverse_events"
-}
-```
-
-**Grouped conditions** - Multiple drug names with conditions:
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "(patient.drug.medicinalproduct:(cetirizine+OR+loratadine))+AND+serious:2",
-  "search_type": "adverse_events"
-}
-```
-
-**Geographic filtering** - Events by country with drug and severity:
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "occurcountry:US+AND+patient.drug.medicinalproduct:lipitor+AND+serious:1",
-  "search_type": "adverse_events"
-}
-```
-
-## Usage Examples
-
-### Comprehensive Drug Search (All Fields)
-
-```javascript
-// Search across all FDA database fields (267 total fields)
-{
-  "method": "lookup_drug",
-  "search_term": "aspirin",
-  "search_type": "general"
-}
-```
-
-### Field-Specific Searches
-
-**General Search Fields (34 available):**
-```javascript
-// Find all discontinued drugs
-{
-  "method": "lookup_drug",
-  "search_term": "Discontinued",
-  "search_type": "general",
-  "fields_for_general": "products.marketing_status"
-}
-
-// Search by manufacturer
-{
-  "method": "lookup_drug",
-  "search_term": "Pfizer",
-  "search_type": "general",
-  "fields_for_general": "openfda.manufacturer_name"
-}
-
-// Find drugs by dosage form
-{
-  "method": "lookup_drug",
-  "search_term": "TABLET",
-  "search_type": "general",
-  "fields_for_general": "products.dosage_form"
-}
-```
-
-**Adverse Events Fields (66 available):**
-```javascript
-// Find headache reactions
-{
-  "method": "lookup_drug",
-  "search_term": "headache",
+  "search_term": "doxorubicin",
   "search_type": "adverse_events",
-  "fields_for_adverse_events": "patient.reaction.reactionmeddrapt"
-}
-
-// Find serious adverse events
-{
-  "method": "lookup_drug",
-  "search_term": "1",
-  "search_type": "adverse_events",
-  "fields_for_adverse_events": "serious"
-}
-
-// Find events by patient gender (1=male, 2=female)
-{
-  "method": "lookup_drug",
-  "search_term": "1",
-  "search_type": "adverse_events",
-  "fields_for_adverse_events": "patient.patientsex"
-}
-```
-
-**Label Search Fields (167 available):**
-```javascript
-// Find labels with specific warnings
-{
-  "method": "lookup_drug",
-  "search_term": "pregnancy",
-  "search_type": "label",
-  "fields_for_label": "warnings"
-}
-
-// Search for drug interactions
-{
-  "method": "lookup_drug",
-  "search_term": "warfarin",
-  "search_type": "label",
-  "fields_for_label": "drug_interactions"
-}
-
-// Find dosage information for specific conditions
-{
-  "method": "lookup_drug",
-  "search_term": "pediatric",
-  "search_type": "label",
-  "fields_for_label": "dosage_and_administration"
-}
-```
-
-**Recalls Fields (39 available):**
-```javascript
-// Find recalls by recalling firm
-{
-  "method": "lookup_drug",
-  "search_term": "Pfizer",
-  "search_type": "recalls",
-  "fields_for_recalls": "recalling_firm"
-}
-
-// Find Class I recalls (most serious)
-{
-  "method": "lookup_drug",
-  "search_term": "I",
-  "search_type": "recalls",
-  "fields_for_recalls": "classification"
-}
-
-// Search recalls by product description
-{
-  "method": "lookup_drug",
-  "search_term": "tablet",
-  "search_type": "recalls",
-  "fields_for_recalls": "product_description"
-}
-```
-
-**Shortages Fields (44 available):**
-```javascript
-// Find current shortages by status
-{
-  "method": "lookup_drug",
-  "search_term": "Currently+in+Shortage",
-  "search_type": "shortages",
-  "fields_for_shortages": "status"
-}
-
-// Search shortages by therapeutic category
-{
-  "method": "lookup_drug",
-  "search_term": "CEPHALOSPORIN",
-  "search_type": "shortages",
-  "fields_for_shortages": "therapeutic_category"
-}
-
-// Find shortages by company name
-{
-  "method": "lookup_drug",
-  "search_term": "Pfizer",
-  "search_type": "shortages",
-  "fields_for_shortages": "company_name"
-}
-```
-
-### Detailed Drug Label
-
-```javascript
-// Get FDA-approved prescribing information for Tylenol
-{
-  "method": "lookup_drug",
-  "search_term": "Tylenol",
-  "search_type": "label"
-}
-```
-
-### Safety and Adverse Events
-
-```javascript
-// Check adverse events for ibuprofen
-{
-  "method": "lookup_drug",
-  "search_term": "ibuprofen",
-  "search_type": "adverse_events"
-}
-```
-
-### Drug Recalls
-
-```javascript
-// Search for recalls related to blood pressure medications
-{
-  "method": "lookup_drug",
-  "search_term": "lisinopril",
-  "search_type": "recalls",
+  "count": "patient.reaction.reactionmeddrapt.exact",
   "limit": 10
 }
 ```
 
-### Drug Shortages
+## Orange Book and Purple Book Behavior
 
-```javascript
-// Monitor current drug supply shortages
-{
-  "method": "lookup_drug",
-  "search_term": "bupivacaine",
-  "search_type": "shortages",
-  "limit": 10
-}
+The server downloads the official FDA Orange Book ZIP archive and the monthly FDA Purple Book CSV file on first local query, builds a local SQLite database (`data/orange-purple-book.db`) atomically, and refreshes the database after 30 days.
+
+- **Therapeutic equivalence (`get_therapeutic_equivalents`):** Selects the matching Reference Listed Drug (RLD) when available, or falls back to another matching brand or ingredient search. When dosage form, route, strength, and numbered TE codes are present, it matches ANDA generics against those fields and separates other strengths (`otherStrengthTeRatedGenerics`), incompatible numbered TE groups (`otherTeGroupGenerics`), non-A-rated rows (`nonTeGenerics`), and other formulations (`otherFormulationGenerics`). When reference form, route, or strength fields are missing, matching falls back to the available fields, so verify clinical substitutability directly in the FDA Orange Book.
+- **Patent cliff (`analyze_patent_cliff`):** Aggregates all NDAs that share the resolved brand's trade name (whether you search by brand or by active ingredient), excludes delisted patents, and deduplicates patents across product numbers and use codes. The `latestListedExpiry` field reports the latest active listed patent or exclusivity date and includes a disclaimer because listed dates do not reflect litigation, settlements, or Paragraph IV challenges.
+- **Biosimilar interchangeability (`get_biosimilar_interchangeability`):** Groups biosimilars by reference-product family. If a query matches multiple reference products (for example, `denosumab` matching both `Prolia` and `Xgeva`, or an applicant name such as `Pfizer`), the response sets `ambiguous: true` and lists `referenceProductFamilies` instead of merging unrelated families.
+
+For schema and architecture details, read [Orange and Purple Book implementation guide](docs/orange-purple-book-implementation.md) and [Orange and Purple Book database schema](docs/orange-purple-book-schema.md).
+
+## Development and Testing
+
+```bash
+npm run typecheck   # Run TypeScript type checking
+npm run build       # Compile TypeScript to build/
+npm run lint        # Run ESLint across src/
+npm test            # Run all automated unit and MCP stdio tests
 ```
-
-### Orange Book - Patents and Generic Equivalents
-
-```javascript
-// Search for Prozac and its generic equivalents
-{
-  "method": "search_orange_book",
-  "drug_name": "Prozac",
-  "include_generics": true
-}
-
-// Find AB-rated therapeutically equivalent generics for fluoxetine
-{
-  "method": "get_therapeutic_equivalents",
-  "drug_name": "fluoxetine"
-}
-
-// Get patent and exclusivity data for Lipitor (NDA 020702)
-{
-  "method": "get_patent_exclusivity",
-  "nda_number": "020702"
-}
-
-// Analyze patent cliff for Ozempic - when will generics enter?
-{
-  "method": "analyze_patent_cliff",
-  "drug_name": "semaglutide",
-  "years_ahead": 10
-}
-```
-
-### Purple Book - Biologics and Biosimilars
-
-```javascript
-// Search for Humira and all adalimumab biosimilars
-{
-  "method": "search_purple_book",
-  "drug_name": "adalimumab"
-}
-
-// Check which biosimilars are interchangeable with Humira
-{
-  "method": "get_biosimilar_interchangeability",
-  "reference_product": "Humira"
-}
-
-// Find all Dupixent (dupilumab) biosimilars
-{
-  "method": "search_purple_book",
-  "drug_name": "dupilumab"
-}
-```
-
-**Real-World Example Results:**
-
-- **Ozempic (semaglutide)**: 72 active patents, first patent expires Aug 2025, but generic entry estimated Jan 2028 (2.1 years away)
-- **Humira (adalimumab)**: 10 biosimilars approved, only Hyrimoz is interchangeable (since April 2025)
-- **Prozac (fluoxetine)**: All patents expired, 46 AB-rated generic equivalents available
-- **Trikafta**: 109 active patents, orphan exclusivity until 2031, extensive patent protection
-
-### Available Search Fields
-
-The API supports searching across FDA database fields total. Use field-specific parameters for targeted searches:
-
-- **`fields_for_general`**: 34 fields for general drug data searches
-- **`fields_for_adverse_events`**: 66 fields for adverse events searches
-- **`fields_for_label`**: 167 fields for drug label searches
-- **`fields_for_recalls`**: 39 fields for recalls and enforcement searches
-- **`fields_for_shortages`**: 44 fields for drug shortages searches
-
-#### OpenFDA Section (16 fields)
-- `openfda.application_number` - FDA application number
-- `openfda.brand_name` - Brand/trade name of the drug
-- `openfda.generic_name` - Generic name of the drug
-- `openfda.manufacturer_name` - Name of the manufacturer
-- `openfda.nui` - Numeric identifier for ingredients
-- `openfda.package_ndc` - Package-level National Drug Code
-- `openfda.pharm_class_cs` - Chemical structure pharmacologic class
-- `openfda.pharm_class_epc` - Established pharmacologic class
-- `openfda.pharm_class_pe` - Physiologic effect pharmacologic class
-- `openfda.pharm_class_moa` - Mechanism of action pharmacologic class
-- `openfda.product_ndc` - Product-level National Drug Code
-- `openfda.route` - Route of administration
-- `openfda.rxcui` - RxNorm concept unique identifier
-- `openfda.spl_id` - Structured Product Labeling identifier
-- `openfda.spl_set_id` - SPL document set identifier
-- `openfda.substance_name` - Name of the active substance
-- `openfda.unii` - Unique Ingredient Identifier
-
-#### Products Section (9 fields)
-- `products.active_ingredients.name` - Name of active ingredient
-- `products.active_ingredients.strength` - Strength of active ingredient
-- `products.dosage_form` - Dosage form (e.g., "TABLET", "CAPSULE")
-- `products.marketing_status` - Marketing status (e.g., "Discontinued", "Prescription")
-- `products.product_number` - Product number within application
-- `products.reference_drug` - Reference drug designation
-- `products.reference_standard` - Reference standard designation
-- `products.route` - Route of administration
-- `products.te_code` - Therapeutic equivalence evaluation code
-
-#### Submissions Section (10+ fields)
-- `submissions.application_docs` - Application documentation
-- `submissions.review_priority` - Review priority designation
-- `submissions.submission_class_code` - Submission classification code
-- `submissions.submission_class_code_description` - Description of submission class
-- `submissions.submission_number` - Sequential submission number
-- `submissions.submission_property_type.code` - Property type code
-- `submissions.submission_public_notes` - Public notes about submission
-- `submissions.submission_status` - Current status of submission
-- `submissions.submission_status_date` - Date of status change
-- `submissions.submission_type` - Type of submission
-
-#### Usage Examples by Field Type
-
-**Search by Marketing Status:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "Discontinued",
-  "search_type": "general",
-  "fields_for_general": "products.marketing_status"
-}
-```
-
-**Search by Manufacturer:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "Pfizer",
-  "search_type": "general", 
-  "fields_for_general": "openfda.manufacturer_name"
-}
-```
-
-**Search by Dosage Form:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "INJECTION",
-  "search_type": "general",
-  "fields_for_general": "products.dosage_form"
-}
-```
-
-**Search by Active Ingredient:**
-```json
-{
-  "method": "lookup_drug",
-  "search_term": "acetaminophen",
-  "search_type": "general",
-  "fields_for_general": "products.active_ingredients.name"
-}
-```
-
-## Response Format
-
-All responses include:
-
-```json
-{
-  "success": true,
-  "query": "aspirin",
-  "search_type": "general",
-  "total_results": 150,
-  "results": [...],
-  "metadata": {
-    "total": 150,
-    "skip": 0,
-    "limit": 10
-  }
-}
-```
-
-## Search Tips
-
-### Drug Names
-- Use both **generic names** (e.g., "acetaminophen") and **brand names** (e.g., "Tylenol")
-- Try different name variations if initial search returns no results
-- Include common spellings and abbreviations
-- Use wildcards for partial matches (e.g., `child*` for children's medications)
-
-### Search Types
-- **`general`**: Comprehensive search across all FDA database fields (34 fields available)
-- **`label`**: Detailed prescribing information and FDA-approved labels (167 fields available)
-- **`adverse_events`**: Safety data and adverse reaction reports (66 fields available)
-- **`recalls`**: Drug recalls and safety alerts (39 fields available)
-- **`shortages`**: Current drug supply shortages and availability (44 fields available)
-
-### Complex Query Strategies
-- **Boolean Logic**: Combine conditions with `AND`/`OR` operators
-- **Field Targeting**: Use `openfda.field_name:value` syntax for precise searches
-- **Range Queries**: Use `[min+TO+max]` for age, date, or numeric ranges
-- **Wildcards**: Use `*` for pattern matching (`*5*`, `MEF*`)
-- **Special Modifiers**: Use `_exists_:field` or `_missing_:field` for data completeness
-
-### Field-Specific Searching
-- Use `fields_for_general` for general drug data (34 options)
-- Use `fields_for_adverse_events` for adverse events (66 options)
-- Use `fields_for_label` for drug label searches (167 options)
-- Use `fields_for_recalls` for recalls and enforcement (39 options)
-- Use `fields_for_shortages` for drug shortages (44 options)
-- Examples: `products.marketing_status`, `patient.reaction.reactionmeddrapt`, `warnings`, `recalling_firm`, `status`
-- Enables precise queries like finding discontinued drugs, specific adverse reactions, label warnings, recall classifications, or shortage statuses
-
-### Advanced Query Examples
-- **Multi-condition**: `drug:aspirin+AND+form:TABLET+AND+status:active`
-- **Age-specific**: `patient.patientonsetage:[18+TO+65]` for adults
-- **Geographic**: `occurcountry:US+AND+serious:1` for US serious events
-- **Time-based**: `receiptdate:[2023-01-01+TO+2023-12-31]` for 2023 data

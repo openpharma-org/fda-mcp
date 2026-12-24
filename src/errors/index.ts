@@ -137,13 +137,19 @@ export class ErrorHandler {
         }
       }
 
-      // Handle network errors
-      if (error.message.includes('ECONNREFUSED') || error.message.includes('ENOTFOUND')) {
+      // Handle network errors (including native fetch TypeError wrapping Node undici cause codes)
+      const cause = (error as Error & { cause?: { code?: string; message?: string } }).cause;
+      const causeCode = cause?.code || '';
+      const combinedMsg = `${error.message} ${causeCode} ${cause?.message || ''}`;
+      if (
+        error.message === 'fetch failed' ||
+        /ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET/.test(combinedMsg)
+      ) {
         return this.createError(
           FdaErrorType.NETWORK_ERROR,
-          'Unable to connect to FDA API',
+          `Unable to connect to FDA API${causeCode ? ` (${causeCode})` : ''}`,
           'FDA_CONNECTION_ERROR',
-          { endpoint, originalError: error.message },
+          { endpoint, causeCode: causeCode || undefined, originalError: error.message },
           error,
           requestId
         );
@@ -332,8 +338,14 @@ export class ErrorHandler {
         }
         return false;
 
-      case FdaErrorType.RATE_LIMIT_ERROR:
+      case FdaErrorType.RATE_LIMIT_ERROR: {
+        // Do not retry prematurely if the server requested a Retry-After longer than our wait cap (60s)
+        const retryAfterMs = (error.details as { retryAfterMs?: number } | undefined)?.retryAfterMs;
+        if (typeof retryAfterMs === 'number' && retryAfterMs > 60000) {
+          return false;
+        }
         return true; // Can retry after waiting
+      }
 
       case FdaErrorType.VALIDATION_ERROR:
         return false; // Don't retry validation errors
@@ -345,9 +357,14 @@ export class ErrorHandler {
 
   public getRetryDelay(error: FdaError, attempt: number): number {
     switch (error.type) {
-      case FdaErrorType.RATE_LIMIT_ERROR:
+      case FdaErrorType.RATE_LIMIT_ERROR: {
+        const retryAfterMs = (error.details as { retryAfterMs?: number } | undefined)?.retryAfterMs;
+        if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+          return Math.min(retryAfterMs, 60000);
+        }
         // Exponential backoff for rate limits
         return Math.min(1000 * Math.pow(2, attempt), 30000);
+      }
 
       case FdaErrorType.NETWORK_ERROR:
       case FdaErrorType.TIMEOUT_ERROR:

@@ -5,6 +5,10 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { BaseTool } from './base.js';
 import { FdaInfoTool } from './fda-info.js';
+import { ResolveDrugTool } from './resolve-drug.js';
+import { GetLabelSectionsTool, CompareLabelsTool } from './label-tools.js';
+import { SummariseAdverseEventsTool } from './faers-summary.js';
+import { GetApprovalHistoryTool } from './approval-history.js';
 import { logger } from '../logging/index.js';
 import { paginationService, PaginatedRequest, PaginatedResponse } from '../utils/pagination.js';
 
@@ -35,9 +39,13 @@ export class FdaToolRegistry implements ToolRegistry {
   }
 
   private initializeTools(): void {
-    // Register all available tools
-    const fdaInfoTool = new FdaInfoTool();
-    this.register(fdaInfoTool as any);
+    // Register unified compatibility tool + focused oncology/pharma research tools
+    this.register(new FdaInfoTool() as any);
+    this.register(new ResolveDrugTool() as any);
+    this.register(new GetLabelSectionsTool() as any);
+    this.register(new CompareLabelsTool() as any);
+    this.register(new SummariseAdverseEventsTool() as any);
+    this.register(new GetApprovalHistoryTool() as any);
 
     logger.info('Tool registry initialized', {
       toolCount: this.tools.size,
@@ -123,13 +131,20 @@ export class FdaToolRegistry implements ToolRegistry {
     return paginationService.paginateArray(allTools, request);
   }
 
+  private unwrapZodObject(schema: any): any {
+    let current = schema;
+    while (current && typeof current.innerType === 'function') {
+      current = current.innerType();
+    }
+    return current;
+  }
+
   private extractSchemaDefinition(schema: any): Record<string, unknown> {
     try {
-      // Extract Zod schema definition for MCP compatibility
-      if (schema && 'shape' in schema) {
+      const unwrapped = this.unwrapZodObject(schema);
+      if (unwrapped && 'shape' in unwrapped) {
         const shape: Record<string, unknown> = {};
-        for (const [key, value] of Object.entries(schema.shape)) {
-          // Simplified schema extraction
+        for (const [key, value] of Object.entries(unwrapped.shape)) {
           shape[key] = {
             type: this.getZodType(value),
             description: this.getZodDescription(value)
@@ -138,7 +153,7 @@ export class FdaToolRegistry implements ToolRegistry {
         return {
           type: 'object',
           properties: shape,
-          required: this.getRequiredFields(schema)
+          required: this.getRequiredFields(unwrapped)
         };
       }
       return { type: 'object' };
@@ -161,7 +176,9 @@ export class FdaToolRegistry implements ToolRegistry {
       case 'ZodArray': return 'array';
       case 'ZodObject': return 'object';
       case 'ZodEnum': return 'string';
-      case 'ZodOptional': return this.getZodType(zodSchema._def?.innerType);
+      case 'ZodOptional':
+      case 'ZodDefault':
+        return this.getZodType(zodSchema._def?.innerType);
       default: return 'unknown';
     }
   }
@@ -176,11 +193,13 @@ export class FdaToolRegistry implements ToolRegistry {
 
   private getRequiredFields(schema: any): string[] {
     try {
-      if (schema && schema._def && schema._def.shape) {
+      const unwrapped = this.unwrapZodObject(schema);
+      const shape = unwrapped?.shape;
+      if (shape && typeof shape === 'object') {
         const required: string[] = [];
-        for (const [key, value] of Object.entries(schema._def.shape)) {
-          // Check if field is optional
-          if (!(value as any)._def?.typeName?.includes('Optional')) {
+        for (const [key, value] of Object.entries(shape)) {
+          const typeName = (value as any)?._def?.typeName || '';
+          if (!typeName.includes('Optional') && !typeName.includes('Default')) {
             required.push(key);
           }
         }
@@ -321,6 +340,10 @@ export const toolRegistry = new FdaToolRegistry();
 
 // Export tool classes for direct use
 export { FdaInfoTool } from './fda-info.js';
+export { ResolveDrugTool } from './resolve-drug.js';
+export { GetLabelSectionsTool, CompareLabelsTool } from './label-tools.js';
+export { SummariseAdverseEventsTool } from './faers-summary.js';
+export { GetApprovalHistoryTool } from './approval-history.js';
 export { BaseTool } from './base.js';
 
 // Utility functions

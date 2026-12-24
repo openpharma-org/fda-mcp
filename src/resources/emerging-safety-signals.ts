@@ -5,29 +5,36 @@
 
 import { BaseResource, ResourceContent } from './base.js';
 import { logger } from '../logging/index.js';
+import { FdaApiClient, getSharedFdaClient } from '../api/client.js';
 
 export class RecentSafetyAlertsResource extends BaseResource {
-  constructor() {
+  private fdaClient: FdaApiClient;
+
+  constructor(fdaClient?: FdaApiClient) {
     super(
       'fda://safety/alerts/recent',
       'Recent Safety Alerts',
       'Recent FDA enforcement actions and safety alerts from the last 90 days',
       'application/json'
     );
+    this.fdaClient = fdaClient ?? getSharedFdaClient();
   }
 
   async getContent(): Promise<ResourceContent> {
     const requestId = `safety-alerts-${Date.now()}`;
 
     try {
-      // Fetch recent FDA enforcement actions (safety-related recalls)
-      const enforcementUrl = 'https://api.fda.gov/drug/enforcement.json?search=classification:(Class+I+OR+Class+II)&sort=recall_initiation_date:desc&limit=50';
-      const enforcementResponse = await fetch(enforcementUrl);
-      if (!enforcementResponse.ok) {
-        throw new Error(`FDA Enforcement API error: ${enforcementResponse.status}`);
-      }
-      const enforcementData = await enforcementResponse.json();
-      const recentEnforcements = enforcementData?.results || [];
+      const enforcementData = await this.fdaClient.rawQuery(
+        '/drug/enforcement.json',
+        new URLSearchParams([
+          ['search', 'classification:("Class I" OR "Class II")'],
+          ['sort', 'recall_initiation_date:desc'],
+          ['limit', '50']
+        ]),
+        requestId,
+        { timeout: 15000 }
+      );
+      const recentEnforcements = (enforcementData?.results || []) as Array<Record<string, any>>;
 
       // Filter for recent safety-related enforcement actions (last 90 days)
       const ninetyDaysAgo = new Date();
@@ -49,9 +56,9 @@ export class RecentSafetyAlertsResource extends BaseResource {
 
       const safetyAlerts = {
         reportGenerated: new Date().toISOString(),
-        analysisWindow: "Last 90 days",
+        analysisWindow: 'Last 90 days',
         totalActiveAlerts: recentSafetyActions.length,
-        dataSource: "FDA Drug Enforcement Database (OpenFDA)",
+        dataSource: 'FDA Drug Enforcement Database (OpenFDA)',
 
         urgentSafetyAlerts: recentSafetyActions
           .filter((action: any) => action.classification === 'Class I')
