@@ -137,6 +137,12 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
       this.toolName,
       this.description,
       schemaShape,
+      {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true
+      },
       async (args: any, extra?: { signal?: AbortSignal }) => {
         return this.safeExecute(args, extra?.signal);
       }
@@ -174,6 +180,11 @@ export abstract class BaseTool<TParams = Record<string, unknown>> {
 
       // Execute the tool with cancellation support
       const result = await this.executeWithCancellation(validatedParams, requestId, cancellationToken);
+
+      // Final cancellation guard: never return success if the caller aborted during execution
+      if (cancellationToken.isCancelled) {
+        throw new Error(`Operation cancelled: ${cancellationToken.reason || 'Client cancelled request'}`);
+      }
 
       // Add execution metadata
       const executionTime = Date.now() - startTime;
